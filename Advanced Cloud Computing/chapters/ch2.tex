@@ -1,183 +1,1045 @@
-\chapter{Virtualization and Isolation}
+% Figure placeholder: includes the image if the file exists, otherwise draws a labelled box
+\providecommand{\figph}[2][\linewidth]{%
+  \IfFileExists{#2}{\includegraphics[width=#1]{#2}}{%
+    \fbox{\parbox[c][4cm][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small\ttfamily\detokenize{#2}\\[3pt]\rmfamily\itshape (figure to be added)}}}}
 
-\section{Linux Namespaces}
+\chapter{Containers Deep Dive} \label{ch:containers_deep}
 
-Linux Namespaces enable lightweight isolation by creating separate views of system resources for groups of processes. This capability underpins modern containerization, ensuring that processes running in one namespace remain unaware of those in another. By confining access to system resources, namespaces allow multiple containerized workloads to share a single kernel while maintaining logical separation.
+\vspace{-1em}
 
-\textbf{Process ID (PID)}
+The basic course introduced containers as ordinary Linux processes isolated through namespaces and control groups. This chapter opens that black box: it first establishes the core concepts of the container ecosystem (images, engines, and runtimes) and explains how Docker, Podman, and Kubernetes combine them. It then explores the kernel features enabling isolation, focusing on capabilities and namespaces, particularly network namespaces, which are essential to understanding Kubernetes. Finally, it introduces practical tools (OCI runtimes, Podman, and CRI-O), the interface for exposing devices such as GPUs to containers, and the basics of YAML.
 
-The PID namespace gives each container its own process numbering scheme, starting with PID 1. Within this namespace, processes are invisible to those in the host system or other namespaces. This setup allows containers to manage processes as though they are on a dedicated machine, enabling features like container migration or suspension without affecting the global PID space.
+\section{The Container Ecosystem} \label{sec:container_ecosystem}
 
-\textbf{UNIX Time-sharing System (UTS)}
+The word \emph{container} is used loosely in everyday language: it may refer to an image downloaded from a website, to a running process, or to the whole software that manages them. A precise vocabulary is therefore the first step, since each of the components below plays a distinct role and the same names will recur in the Kubernetes chapters.
 
-The UTS namespace isolates hostname and domain name information, letting containers adopt distinct network identities. Updating the hostname inside one UTS namespace will not affect the host or other containers, ensuring clarity in multi-tenant or multi-instance environments.
+\subsection{Core Definitions} \label{sec:core_definitions}
 
-\textbf{Inter-Process Communication (IPC)}
+\subsubsection{Images and Repositories}
 
-The IPC namespace confines shared memory regions, semaphores, and message queues to the container, preventing them from overlapping with the host or other containers. This mechanism is essential for complex applications that rely on inter-process communication but also need to remain isolated from external processes.
+A \bfit{container image} is a file pulled down from a \textbf{registry server} and used locally as the mount point of a container; in layman's terms, it is a \emph{container at rest}. Several formats exist (Docker, Appc, LXD), but the most common is the one standardized by the \textbf{Open Container Initiative (OCI)}.
 
-\textbf{TIME}
+\begin{warningblock}[Image or repository?]
+    People often say ``container image'' when they actually mean a \bfit{repository}, that is, a bundle of several image layers together with the metadata that describes them (the \plaintt{manifest.json}). The two can be approximated to each other in everyday use, but it is important to remember that a repository is made of layers and is not a single opaque file.
+\end{warningblock}
 
-The Time namespace allows processes to operate under a virtualized system clock. This feature is particularly valuable in scenarios where an application requires time-dependent testing or simulation without altering the host system’s actual clock. Processes within this namespace perceive a separate notion of system time, enabling careful control of time-related behaviors.
+Repositories are identified by names with a precise structure, where the registry and the tag may be omitted and then take default values: \plaintt{REGISTRY/optional-groups/REPOSITORY[:TAG]}. For example, pulling \plaintt{rhel7} is a shorthand for the fully qualified request below.
 
-\textbf{Mount (MNT)}
+\begin{codeblock}[language=bash]
+# What does 'docker pull rhel7' really mean?
+docker pull registry.access.redhat.com/rhel7:latest
+\end{codeblock}
 
-The Mount namespace enables containers to have distinct filesystem views. Changes to mounts inside the namespace, such as mounting or unmounting filesystems, do not propagate to the host or other containers. This strategy is vital for secure sandboxing, as it prevents containers from altering critical host filesystem paths.
+\subsubsection{Container Engines}
 
-\textbf{Control Groups (CGROUPS)}
-Control Groups (\texttt{cgroups}) work in tandem with namespaces to manage resource usage at a granular level. Administrators or container engines can specify memory, CPU, or I/O constraints on groups of processes, ensuring that rogue or heavily loaded containers cannot starve other processes on the system.
+A \bfit{container engine} is the piece of software the user actually interacts with: it accepts requests (for instance command line options), pulls images and, from the end user's point of view, runs the container, even though the actual execution is delegated to a lower-level component (the runtime). Examples are \texttt{docker}, \texttt{podman}, \texttt{rkt}, \texttt{CRI-O} and \texttt{LXD}; cloud providers often ship engines of their own. It is the software most commonly used in practice.
 
-\begin{definitionblock}[Linux Namespace]
-A Linux Namespace is a kernel-level isolation mechanism that partitions process views of system resources (e.g., PIDs, networks, filesystems), providing each namespace with a restricted environment that does not interfere with other namespaces or the host system.
-\end{definitionblock}
+\subsubsection{Container Runtimes}
 
-\section{The /proc Filesystem and Resource Isolation}
+The \bfit{container runtime} is a lower-level component used inside a container engine. Its reference implementation is \texttt{runc}, the one defined by the OCI Runtime Standard, but alternatives exist, such as \texttt{crun}, \texttt{railcar} and \texttt{Kata Containers}. Its operations are the following:
 
-\textbf{The /proc Filesystem}
+\begin{itemize}[noitemsep]
+    \item use the container mount point provided by the engine;
+    \item use the container metadata provided by the engine;
+    \item start the containerized processes (through the \texttt{clone()} system call);
+    \item set up the cgroups and the SELinux or AppArmor rules of the container.
+\end{itemize}
 
-The \texttt{/proc} filesystem acts as a dynamic interface to the kernel’s internal data structures. It provides real-time information about running processes, CPU features, and memory statistics. Containers typically rely on this pseudo-filesystem to query system resources and modify runtime parameters. Since each container can mount a tailored view of \texttt{/proc}, they perceive only the resources and processes available in their respective namespaces rather than those of the host.
+\subsubsection{Containers}
 
-\textbf{Resource Isolation}
+A \bfit{container} is the runtime instantiation of a container image (more precisely, of a repository). Technically it is a standard Linux process, typically created through the \texttt{clone()} system call instead of \texttt{fork()} followed by \texttt{execvp()}, and isolated further through cgroups, namespaces and mandatory access control frameworks such as SELinux or AppArmor.
 
-Comprehensive resource isolation in Linux emerges from the combination of namespaces and \texttt{cgroups}. Namespaces enforce logical isolation, so that filesystem operations and process visibility remain confined to each container. \texttt{cgroups} impose physical limits, preventing containers from consuming excessive CPU time, memory, or other resources. This synergy enables secure, scalable environments capable of running numerous containers side by side without significant interference.
+\subsubsection{The System Calls Behind a Container} \label{sec:syscalls}
 
-\section{Virtual Machines and Hypervisors}
+The distinction between \texttt{clone()} and the classical process creation primitives is the technical core of containerization, so it is worth recalling what each call does.
 
-\subsection{Virtual Machines (VMs)}
+\begin{itemize}
+    \item \texttt{fork()} creates a new process by duplicating the calling process, which is called the parent, while the new process is the child.
+    \item \texttt{execvp()} replaces the image of the current process with a new one, so that the same process starts running a different program.
+    \item \texttt{clone()} gives precise control over which pieces of the execution context are shared between the caller and the child: for instance whether the two share the virtual address space, the table of file descriptors and the table of signal handlers. Most importantly for containers, it allows the child to be placed in \bfit{separate namespaces}.
+\end{itemize}
 
-Virtual Machines (VMs) allow multiple operating systems to run in complete isolation on a single physical machine by emulating hardware through software. Each VM includes its own kernel, resource management, and filesystem, behaving as if it were a standalone system. This design provides robust security boundaries and reliability, making VMs attractive for scenarios requiring strong isolation, such as running untrusted code or simulating entire environments for testing.
+\medskip
 
-However, VMs often incur higher resource usage and slower startup times when compared to container-based solutions. Because each VM replicates an entire operating system, they demand more memory and processing overhead, which can limit efficiency in environments where large numbers of instances need to run concurrently.
 
-\begin{definitionblock}[Virtual Machine]
-A Virtual Machine is a software-based emulation of a physical computer, featuring its own virtualized hardware, kernel, and operating system. This approach provides strong isolation between different workloads on the same host but can lead to increased resource consumption due to the replication of the underlying OS layers.
-\end{definitionblock}
+\begin{minipage}{0.43\textwidth}
+\subsubsection{Putting the Pieces Together} \label{sec:eco_together}
 
-\begin{definitionblock}[Hypervisor]
-A hypervisor is the software or firmware responsible for creating and running virtual machines, isolating their execution environments from each other and from the underlying hardware.
-\end{definitionblock}
+The components above cooperate as illustrated in \cref{fig:eco_together}. The engine fetches an image from a registry, consisting of a base image selected with \texttt{FROM}, the layers produced by subsequent instructions, and the manifest. Upon user request, it passes the mount point and metadata to the runtime, which calls \texttt{clone()} and configures the isolation, thereby creating the container. In a Kubernetes cluster, the request comes not from a user but from the \texttt{kubelet}, the agent running on each node.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.55\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/eco_together.png}
 
-\subsection{Hypervisors (KVM, QEMU)}
+    \vspace{-0.5em}
 
-Hypervisors form the foundation of virtualization by allocating and managing the hardware resources that VMs consume. They serve as an abstraction layer between the guest operating systems and the physical hardware, ensuring isolation and controlling how resources like CPU, memory, and storage are shared.
+    \captionof{figure}{From a repository (base image, layers, and manifest) to a running container.}
+    \label{fig:eco_together}
+\end{minipage}%
 
-Modern Linux-based hypervisors include \textit{KVM} (Kernel-based Virtual Machine), which takes advantage of hardware virtualization extensions (e.g., Intel VT-x, AMD-V) to provide efficient performance. Meanwhile, \textit{QEMU} is a powerful software emulation tool often paired with KVM to handle additional device emulation tasks, enabling a versatile and configurable virtualization stack. Together, KVM and QEMU provide a solid environment for running multiple VMs on Linux systems without significant overhead.
+\medskip
 
-\section{Containers}
-
-Containers have revolutionized the way applications are developed, deployed, and managed by providing a lightweight and portable environment that encapsulates an application along with its dependencies. Unlike Virtual Machines (VMs), containers share the host operating system's kernel, enabling high efficiency and rapid deployment.
-
-\subsection{Container Definition}
-
-A \textbf{container} is the runtime instantiation of a \textit{container image} from a \textit{repository}. It operates as a standard Linux process, typically created using the \texttt{clone()} system call instead of \texttt{fork()} or \texttt{execvp()}. Containers are further isolated using Linux namespaces and control groups (\texttt{cgroups}), along with security mechanisms like SELinux or AppArmor, ensuring that each container remains isolated from others and the host system.
-
-\begin{definitionblock}[Container]
-A container is a lightweight and portable environment that encapsulates an application together with its necessary dependencies, all running atop the host operating system’s kernel instead of a separate guest OS. This design allows for efficient resource utilization and rapid startup times, making containers ideal for microservices and cloud-native applications.
-\end{definitionblock}
-
-\subsection{Container Image and Repository}
-
-A \textit{container image} is a packaged set of file system layers and metadata that defines how to run a container. It is typically downloaded from a \textit{registry server} and used locally as a mount point when starting containers. While the term \textit{container image} is often used interchangeably with \textit{repository}, it is important to distinguish that a repository comprises multiple image layers and associated metadata, such as \texttt{manifest.json}.
-
-\begin{definitionblock}[Container Image]
-A container image is a packaged set of file system layers and metadata describing how to run a container. It is typically downloaded from a remote registry and mounted locally to launch container processes.
-\end{definitionblock}
-
-Common image formats include \textit{Docker}, \textit{Appc}, \textit{LXD}, and the \textit{Open Container Initiative (OCI)} format, with OCI being the most widely adopted standard. Commands like \texttt{docker pull} or \texttt{podman pull} are used to retrieve images from repositories by referencing their repository names and optional tags.
-
-\begin{observationblock}[Repository vs. Image]
-While \textit{images} and \textit{repositories} are often used interchangeably, it is crucial to understand their distinction. A \textbf{repository} is a collection of related image layers and metadata, identified by a unique name and optional tags. For example, the command \texttt{docker pull registry.access.redhat.com/rhel7:latest} fetches an image from the specified repository, which may contain multiple layers representing incremental changes.
+\begin{observationblock}[Layers and image size]
+    Each Dockerfile instruction produces a layer, and layers are only ever added. If an early layer copies the source code and a later one removes it (as in the example of the figure, where the sources are copied, compiled and then deleted), the image is not smaller: the sources are still stored in the earlier layer and are merely hidden in the later ones.
 \end{observationblock}
 
-\subsection{Container Engines}
+\subsection{Docker, Podman and Kubernetes} \label{sec:stacks}
 
-A \textbf{container engine} is software that orchestrates the lifecycle of containers. It accepts user requests through interfaces like command-line tools, manages container images by pulling them from registries, and initiates or terminates containers using underlying \textit{container runtimes}.
+Real engines are themselves made of several cooperating programs, which differ in how many of them are long-running daemons.
 
-\begin{definitionblock}[Container Engine]
-A container engine is a software layer that orchestrates container lifecycle operations, including image retrieval, container creation, and container management, typically leveraging an underlying container runtime for the actual process isolation.
-\end{definitionblock}
+\vspace{-0.5em}
 
-Examples of container engines include \textit{Docker}, \textit{Podman}, \textit{RKT}, \textit{CRI-O}, and \textit{LXD}. Cloud providers often implement their own container engines tailored to their platforms. For instance, Docker provides a comprehensive stack involving \texttt{docker-cli}, \texttt{docker-compose}, and the \texttt{dockerd} daemon, which interacts with \texttt{containerd} and \texttt{runc} to manage container processes.
+\subsubsection{The Docker Stack}
 
-\subsection{Container Runtimes and System Calls}
+\begin{minipage}{0.45\textwidth}
+    Docker follows a client-server design. Command line clients (\texttt{docker-cli}, \texttt{docker-compose}) talk through the Docker API to the daemon \texttt{dockerd}, the container \emph{engine}, which handles the high-level tasks (login, build, attach, inspect). Below it, \texttt{containerd} is the container manager: it starts the runtimes and manages networks, acting as a kind of high-level runtime. For each container, a \texttt{containerd-shim} provides an abstraction layer that intercepts standard input and output, handles the container life cycle and the I/O, and finally \texttt{runc} creates the container.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.52\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/docker_stack.png}
 
-The \textbf{container runtime} is the low-level component within a container engine responsible for the creation and execution of container processes. Following the OCI Runtime Specification, \texttt{runc} serves as the reference implementation, while alternatives like \texttt{crun}, \texttt{railcar}, and \texttt{katacontainers} offer additional features or optimizations.
+    \vspace{-0.5em}
 
-\begin{definitionblock}[Container Runtime]
-A container runtime is the lower-level component within a container engine that manages the actual creation and execution of container processes. It interfaces directly with the operating system to apply namespaces, cgroups, and other isolation mechanisms.
-\end{definitionblock}
+    \captionof{figure}{The Docker stack.}
+    \label{fig:docker_stack}
+\end{minipage}
 
-Key \textit{system calls} utilized by container runtimes include:
+\vspace{-0.5em}
+
+\subsubsection{The Podman Stack}
+
+\begin{minipage}{0.57\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/podman_stack.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Docker vs Podman stacks.}
+    \label{fig:podman_stack}
+\end{minipage}%
+\hfill
+\begin{minipage}{0.4\textwidth}
+    Podman has the same role as Docker but a flatter structure: the \texttt{podman} command is itself the engine, so there is no central daemon between the user and the containers. Images are built with the companion tool \texttt{buildah}, while a small monitoring process, \texttt{conmon}, plays the part of the shim and \texttt{runc} (or another OCI runtime) creates the container. The absence of a privileged daemon is one of the reasons why Podman works in rootless mode out of the box (\cref{sec:podman}).
+\end{minipage}
+
+\vspace{-0.5em}
+
+\subsubsection{Kubernetes}
+
+Kubernetes does not communicate with Docker or Podman directly. Instead, the \texttt{kubelet} interacts with the container runtime through the \textbf{Container Runtime Interface (CRI)}, a standard API that can be implemented by a dedicated runtime such as CRI-O (\cref{sec:crio}) or by a CRI plugin integrated into a general-purpose engine such as containerd.
+
+\medskip
+
+\begin{minipage}{0.45\textwidth}
+The runtime then relies on the \textbf{Open Container Initiative (OCI)} standard to interact with the lower-level runtime, typically \texttt{runc}. As illustrated in \cref{fig:kube_stack}, a process such as \texttt{conmon} or a shim supervises the execution of the container. By standardizing the interfaces at both levels, CRI and OCI make the components of the stack interchangeable.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.52\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/kube.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Kubernetes container runtime stack.}
+    \label{fig:kube_stack}
+
+    \vspace{-1em}
+\end{minipage}%
+
+\section{Linux Namespaces} \label{sec:namespaces_deep}
+
+A \bfit{namespace} is a feature of the Linux kernel that partitions kernel resources: a set of processes sharing the same namespace sees the same instance of a resource, while processes in a different namespace see another one. A container is, in the end, a process with a private set of namespaces. \cref{tab:ns_list} lists those used in practice, and the \texttt{unshare} flags which creates them from the cli.
+
+\begin{table}[H]
+    \centering
+    \small
+    % \renewcommand{\arraystretch}{1.1}
+    \begin{tabular}{|l|c|l|}
+        \hline
+        \textbf{Namespace} & \textbf{\plaintt{unshare} flag} & \textbf{Isolates} \\
+        \hline
+        PID & \plaintt{-p} & the process ID number space \\
+        Network (net) & \plaintt{-n} & devices, IP addresses, routing tables, firewall rules, ports \\
+        UTS & \plaintt{-u} & the hostname \\
+        User & \plaintt{-U} & user and group IDs, capabilities \\
+        Mount (mnt) & \plaintt{-m} & the list of mount points \\
+        IPC & \plaintt{-i} & shared memory, POSIX message queues, semaphores \\
+        Cgroup & \plaintt{-C} & the view of the cgroup hierarchy \\
+        Time & \plaintt{-T} & the boot time and monotonic clocks \\
+        \hline
+    \end{tabular}
+    \caption{The namespaces used by containers.}
+    \label{tab:ns_list}
+\end{table}
+
+\vspace{-2em}
+
+\subsection{Capabilities} \label{sec:capabilities}
+
+% \subsubsection{From the Superuser to Capabilities}
+
+Linux traditionally distinguishes between \textbf{privileged processes}, running with effective user ID 0 and bypassing kernel permission checks, and \textbf{unprivileged processes}, which are subject to them. Since granting unrestricted superuser privileges is dangerous, they have been split into smaller units called \textbf{capabilities}, which can be enabled independently and are associated with individual threads.
+
+This allows an unprivileged user to perform specific privileged operations without granting a program full root privileges. The traditional mechanism is the \textbf{setuid bit}, which makes a program run with the identity of its owner. In the example below, the \plaintt{s} in the permissions of \plaintt{passwd} indicates that the program runs as its owner, root, allowing any user to change their password. A more fine-grained approach is to grant a program only the specific capabilities it requires.
+
+\begin{codeblock}[language=bash, numbers=none]
+ls -la /usr/bin/passwd
+-rwsr-xr-x. 1 root root 91624 Oct 15 02:00 /usr/bin/passwd
+\end{codeblock}
+
+\subsubsection{Capability Sets}
+
+Every thread holds several sets of capabilities, the most important of which are:
+
 \begin{itemize}
-    \item \texttt{clone()}: Provides fine-grained control over what is shared between the parent and child processes, including namespaces.
-    \item \texttt{fork()}: Duplicates the calling process to create a new process.
-    \item \texttt{execvp()}: Replaces the current process image with a new one.
+    \item \textbf{Permitted}: the limiting superset for the effective capabilities that the thread may assume;
+    \item \textbf{Effective}: the ones actually used by the kernel to perform permission checks for the thread;
+    \item \textbf{Inheritable}, \textbf{Bounding} and \textbf{Ambient}: the sets that govern which capabilities survive, or can be gained, when the thread executes a new program.
 \end{itemize}
 
-These system calls, combined with Linux features like \texttt{cgroups} and namespaces, form the foundation of container isolation and resource management.
+Capabilities control specific groups of system calls. A few examples are \plaintt{CAP\_SYS\_BOOT}, which allows rebooting the machine; \plaintt{CAP\_IPC\_LOCK}, which allows locking memory and allocating huge pages; \plaintt{CAP\_WAKE\_ALARM}, which allows triggering something that wakes up the system; and \plaintt{CAP\_NET\_ADMIN}, which allows network administration operations.
 
-\subsection{Docker Stack vs. Podman Stack}
+\subsubsection{Why They Matter for Containers}
 
-Historically, \textbf{Docker} popularized containerization with a user-friendly CLI and a monolithic daemon (\texttt{dockerd}). The Docker architecture includes:
-\begin{itemize}
-    \item \texttt{docker-cli} or \texttt{docker-compose}
-    \item \texttt{dockerd} (container engine)
-    \item \texttt{containerd} (manager)
-    \item \texttt{containerd-shim}
-    \item \texttt{runc} or a similar runtime
+Capability sets are tied to a user namespace (\cref{sec:user_ns}). Each namespace has therefore its own set of capabilities, and a child namespace can never be granted more capabilities than the process that created it. Containers run with a reduced set, and it will sometimes be necessary to adjust it, for instance in the configuration of Kubernetes pods.
+
+\begin{exampleblock}[Inspecting capabilities with \plaintt{getpcaps}]
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-1.2em, xrightmargin=-1.5em, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+$ getpcaps $$                     # inspect the current shell
+1021810: cap_wake_alarm=i         # one inheritable capability
+$ getpcaps 1                      # inspect PID 1 on the host
+1: =ep                            # all capabilities (effective + permitted)
+$ unshare -UinpmrC -f /bin/bash   # create new user namespaces
+$ whoami                          # check the current user
+root                              # root inside the new user namespace
+$ getpcaps $$                     # inspect the shell's capabilities
+1: =ep                            # all capabilities in the new namespace
+\end{codeblock}
+
+\vspace{-0.5em}
+The current shell has only one inheritable capability, whereas the host's PID 1 has all capabilities in its effective and permitted sets (\plaintt{=ep}). After creating a new user namespace, the shell becomes root within it and also gains all capabilities. These privileges, however, apply only to the resources governed by that namespace and do not extend to the host.
+\end{exampleblock}
+
+\subsection{User Namespaces} \label{sec:user_ns}
+
+\subsubsection{Isolation of Identity and Privilege}
+
+The user namespace (\texttt{-U}) is the most important: it isolates security-related identifiers and attributes (user and group IDs, keyrings, and capabilities), allowing a process to have different user and group IDs inside and outside the namespace. In particular, a process can have user ID 0 (root) inside the namespace while remaining unprivileged outside, which is how rootless containers work. Capabilities within a user namespace grant privileges only over the resources it governs.
+
+\smallskip
+
+\begin{minipage}{0.45\textwidth}
+\subsubsection{Ownership of Other Namespaces}
+
+An unprivileged process can create a new user namespace, becoming root inside it while remaining unprivileged outside. However, creating a user namespace does not automatically create new namespaces of other types: the process continues to use the existing ones, which are inherited from its parent context and remain owned by the original user namespace. 
+
+
+\end{minipage}%
+\hfill
+\begin{minipage}{0.52\textwidth}
+    \centering
+    \figph[\textwidth]{assets/ns_hierarchy.png}
+    
+    \vspace{-0.5em}
+    
+    \captionof{figure}{A new unprivileged user namespace inherits the existing namespaces, which remain owned by the initial user namespace.}
+    \label{fig:kube_stack}
+    
+\end{minipage}%
+
+As a result, the capabilities gained inside the new user namespace do not grant privileges over these inherited namespaces. For example, a process running as root inside a user namespace created with \plaintt{unshare -Ur} cannot modify the routing table of the inherited network namespace.
+
+\vspace{-0.2em}
+
+\subsection{Mount Namespaces} \label{sec:mount_ns}
+
+\subsubsection{Isolating the File System View}
+
+A mount namespace (\texttt{-m}) isolates the list of mount points visible to the processes within it. Each mount namespace therefore provides its own view of the filesystem hierarchy, allowing mounts and unmounts to be performed independently of other namespaces, including the host.
+
+\begin{warningblock}[A new mount namespace is not empty]
+    A freshly created mount namespace starts as a copy of its parent's mounts. Actions taken on a poorly configured mount namespace therefore impact the host.
+
+\vspace{-0.3em}
+\end{warningblock}
+
+\subsubsection{Mount Point Propagation}
+
+The reason for the warning above is the \textbf{shared subtree} feature: mount points propagate between mount namespaces. Propagation is controlled by the type assigned to each mount point:
+
+\begin{itemize}[noitemsep]
+    \item \textbf{shared}: the mount belongs to a peer group, and any change propagates to all members;
+    \item \textbf{slave}: one-way propagation; events propagate from the master to the slave, but not vice versa;
+    \item \textbf{shared and slave}: the mount point has a master, but also its own peer group; the master is not notified of its changes;
+    \item \textbf{private}: it neither receives nor forwards propagation events;
+    \item \textbf{unbindable}: a private mount that, in addition, cannot be bind mounted.
 \end{itemize}
 
-In contrast, \textbf{Podman} offers a daemonless experience, eliminating the need for a central background daemon like \texttt{dockerd}. Instead, \texttt{podman-cli} interacts directly with utilities such as \texttt{conmon} and \texttt{runc}, enabling rootless container execution without the overhead or security concerns associated with a central daemon.
+\subsection{PID Namespaces} \label{sec:pid_ns}
 
-\subsection{Kubernetes Integration}
+\subsubsection{PIDs Inside and Outside}
 
-For large-scale orchestration, \textbf{Kubernetes} utilizes the Container Runtime Interface (CRI) to interact with various container runtimes. While Docker was traditionally the default runtime, many Kubernetes deployments are transitioning to \textbf{CRI-O} or \textbf{containerd} to better align with the CRI specifications. Kubernetes leverages standard APIs to manage container deployment, networking, and scaling across multiple nodes, ensuring seamless operation within a cluster.
+A PID namespace (\texttt{-p}) isolates the process ID number space: processes in different namespaces can have the same PID. Seen from the host, a containerized process has two PIDs, one inside and one outside the namespace, and the kernel keeps the mapping between them. A process can only see processes of its own namespace (and sub-namespaces). This also allows to suspend, resume and migrate a container. The following commands compare the two views of the same process.
 
-\subsection{Capabilities and User Namespaces}
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+# Outside the container: inspect the bash process on the host
+$ ps -o pid,ppid,comm
+    PID    PPID  COMMAND
+ 573787  573756  bash
+ 584788  573787  ps
 
-Linux \textbf{capabilities} enhance security by dividing the traditional superuser privileges into distinct, manageable units (e.g., \texttt{CAP\_NET\_ADMIN}, \texttt{CAP\_SYS\_BOOT}). This allows containers to be granted only the specific capabilities they require, minimizing potential security risks.
+# Inside the container: inspect the same process
+[root@container /]$ ps -o pid,ppid,comm
+    PID    PPID  COMMAND
+      1       0  bash
+     37       1  ps
+\end{codeblock}
 
-\begin{definitionblock}[Capability]
-A capability is a distinct unit of privilege that can be independently enabled or disabled for a process. This granularity allows for more secure and controlled permission management compared to the all-or-nothing superuser model.
-\end{definitionblock}
+\subsubsection{The Role of PID 1}
 
-\textbf{User namespaces} extend the capability concept by allowing a process to appear as root within the container while being an unprivileged user on the host system. This separation ensures that even if a process inside the container has root-like privileges, it does not pose a security threat to the host environment.
+When a Linux system boots, the kernel loads and starts the first user-space program, which receives PID 1 (usually \texttt{systemd}). It becomes the parent of all processes, starts daemons, manages runlevels and targets, and handles shutdowns and reboots. Each new PID namespace also starts numbering from 1, so its first process plays a similar role within the container: it runs the primary application, parents its other processes, and cleans up resources, including zombie processes. This explains the common container principle of \textbf{\emph{one service per container}}, which also allows each project component to be matched with its own requirements, including hardware.
 
-Capabilities are tied to user namespaces, meaning each namespace has its own set of capabilities. A child namespace cannot be granted more capabilities than the creating process possesses in its own namespace, ensuring controlled privilege escalation and enhancing overall security.
+\vspace{-0.2em}
 
-\subsection{Mount Namespace Propagation}
+\subsubsection{Signals}
 
-The \textbf{Mount namespace} plays a critical role in container security and filesystem management. It isolates mount points, ensuring that changes to the filesystem within a container do not affect the host or other containers. Linux defines several mountpoint propagation modes to control how mount events are shared across namespaces:
-\begin{itemize}
-    \item \texttt{shared}: A mount belongs to a group of peers. Any changes propagate to all members.
-    \item \texttt{slave}: One-way propagation where the master propagates changes to the slave, but not vice versa.
-    \item \texttt{private}: Does not receive or forward any propagation events.
-    \item \texttt{unbindable}: Cannot be bind-mounted.
+\begin{minipage}{0.42\textwidth}
+Processes also communicate through \textbf{signals}, summarized in \cref{tab:signals}. A process can install a handler for a signal, but \plaintt{SIGKILL} and \plaintt{SIGSTOP} cannot be caught or handled. This has an important consequence for PID \textbf{1} of a namespace: it receives only signals for which it has explicitly installed a handler, except for kill and stop, which always take effect.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.55\textwidth}
+\vspace{-0.5em}
+
+    \centering
+    \footnotesize
+    \renewcommand{\arraystretch}{1.15}
+    \setlength{\tabcolsep}{3pt}
+    \begin{tabular}{|l|c|c|l|}
+        \hline
+        \textbf{Signal} & \textbf{Value} & \textbf{Action} & \textbf{Comment} \\
+        \hline
+        \plaintt{SIGHUP}  & 1  & Term & Hangup \\
+        \plaintt{SIGINT}  & 2  & Term & Interrupt from keyboard \\
+        \plaintt{SIGKILL} & 9  & Term & Kill signal \\
+        \plaintt{SIGTERM} & 15 & Term & Termination signal \\
+        \plaintt{SIGCHLD} & 17 & Ign  & Child stopped or terminated \\
+        \plaintt{SIGCONT} & 18 & Cont & Continue if stopped \\
+        \plaintt{SIGSTOP} & 19 & Stop & Stop process \\
+        \hline
+    \end{tabular}
+
+    \vspace{-0.5em}
+
+    \captionof{table}{\small Some signals for inter-process communication.}
+    \label{tab:signals}
+
+    \vspace{-1em}
+\end{minipage}%
+\subsubsection{Zombies and Reparenting}
+
+What does ``cleaning up'' mean? A process that terminates does not disappear immediately: it becomes a \textbf{zombie} and keeps its exit data until the parent collects them with \texttt{wait()} (this is called \emph{reaping}). If, conversely, the parent dies before the child, the child is \textbf{reparented}: the init process (PID 1) adopts it and will reap it when it exits. \cref{fig:process_evolution} shows the two cases.
+
+\begin{figure}[H]
+    \centering
+    \begin{minipage}{0.68\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{assets/immagine 1.png}
+    \end{minipage}%
+    \hspace{1em}
+    \begin{minipage}{0.27\textwidth}
+        \caption{Typical process evolution: a child that exits before its parent (case 1) and a parent that exits before its child, causing reparenting (case 2).}
+        \label{fig:process_evolution}
+    \end{minipage}
+\end{figure}
+
+
+\begin{minipage}{0.47\textwidth}
+\subsubsection{The Container Issue}
+
+Inside a PID namespace the application itself is PID 1 and this creates a fragile situation. If the application dies for whatever reason (it is killed or crashes), there is no PID 1 anymore, and reparenting cannot happen: the orphans remain as zombies and can lead to different problems. Moreover, a PID namespace cannot be destroyed as long as it contains processes; once its PID 1 is gone, the namespace can no longer host new processes, but it persists as long as something keeps a reference to it (until the next reboot).
+\end{minipage}%
+\hfill
+\begin{minipage}{0.49\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/immagine 2.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{When the application (PID 1) dies, its children cannot be reparented.}
+    \label{fig:container_issue}
+\end{minipage}%
+
+\begin{tipsblock}[Use an init system]
+    If the application is poorly written, or has complex dependencies that spawn many children, it should not run directly as PID 1: an init system, such as \plaintt{s6}, can take that role, reaping the zombies and handling the signals correctly.
+\end{tipsblock}
+
+\subsubsection{Pseudo File Systems: the \texttt{/proc} Example}
+
+The \texttt{/proc} file system is an interface to the internal data structures of the kernel: it can be used to obtain information about the system processes and to change certain kernel parameters at runtime. Tools such as \texttt{ps} read it, and this has a practical implication: a new PID namespace alone is not enough to get a correct view of its processes, because \texttt{/proc} is still the one inherited from the host. A mount namespace is needed as well, in which a fresh \texttt{/proc} is mounted.
+
+\begin{codeblock}[language=bash, numbers=none]
+# -p new PID ns, -m new mount ns, -f fork (the shell becomes PID 1)
+unshare -Upr -m -f /usr/bin/bash
+mount -t proc proc /proc  # now ps and pstree show only this namespace
+\end{codeblock}
+
+\begin{figure}[H]
+    \centering
+    \begin{minipage}{0.7\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{assets/immagine 3.png}
+    \label{fig:proc_handson}
+    \end{minipage}%
+    \hspace{2em}
+    \begin{minipage}{0.23\textwidth}
+        \caption{The namespaces created with \texttt{unshare}, and the \texttt{/proc} mounted in the new mount namespace.}
+        \label{fig:process_evolution}
+    \end{minipage}
+\end{figure}
+
+\vspace{-3em}
+
+\subsection{UTS, IPC and Time Namespaces} \label{sec:uts_ipc_time}
+
+\subsubsection{UTS}
+
+The name \emph{UNIX Time-Sharing} (\texttt{-u}) is a historical leftover: today this namespace is used only to segregate the hostname (and the domain name), which matters for instance for the certificates that depend on it. Changing it inside the namespace does not affect the host.
+
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.7em, xrightmargin=-1em, basicstyle=\ttfamily\fontsize{10}{11}\selectfont]
+unshare -Urmpu -f /usr/bin/bash
+hostname                          # spina    (the host's name)
+hostname example
+hostname                          # example  (only inside the namespace)
+\end{codeblock}
+
+\subsubsection{IPC}
+
+The IPC namespace (\texttt{-i}) isolates the mechanisms that processes use to communicate through shared memory areas, POSIX message queues and semaphores. POSIX message queues, for example, are another way to exchange data between processes, in the form of messages; with a private IPC namespace the queues of one container are invisible to the others.
+
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.7em, xrightmargin=-1em, basicstyle=\ttfamily\fontsize{10}{11}\selectfont]
+unshare -Urmpui -f /usr/bin/bash  # create a new IPC namespace
+ipcmk -Q && ipcs -q               # create and list a private message queue
+\end{codeblock}
+
+\subsubsection{Time}
+
+The time namespace (\texttt{-T}) allows a process to play with time, by setting its own view of the boot time. In the example below, the second shell believes the machine was booted $2\cdot10^9$ seconds earlier, which is about 23\,148 days; adding the 4 days of real uptime gives the 23\,152 days reported.
+
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.7em, xrightmargin=-1em, basicstyle=\ttfamily\fontsize{10}{11}\selectfont]
+unshare -Urmpu -f /usr/bin/bash
+uptime                            # 21:03:23 up 4 days, 5:20
+unshare -UrmpuT --boottime 2000000000 -f /usr/bin/bash
+uptime                            # 21:04:05 up 23152 days, 8:54
+\end{codeblock}
+
+\subsection{Cgroup Namespaces and Resource Limits} \label{sec:cgroup_ns}
+
+\subsubsection{The Cgroup Namespace}
+
+Namespaces control what a process can see, while control groups control what it can use. The cgroup namespace belongs to the first family: it re-points the \texttt{/sys/fs/cgroup} folder to the cgroup of the namespace, so that the process only sees its own subtree. A cgroup file system is added when live migrating containers (the namespace can move between hosts together with its configuration) and for security, since it avoids leaking sensitive information about the host's resources. It is also useful if a process in the container has to manage automatically the resources of its own children.
+
+\subsubsection{The Controlled Quantities}
+
+With the unified hierarchy of cgroup v2, each quantity is a file in the cgroup directory. The most important ones are the following.
+
+\vspace{-0.3em}
+
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{File} & \textbf{Controls} \\
+        \hline
+        \plaintt{cpu.max} & maximum CPU time available to the group \\
+        \plaintt{io.max} & maximum I/O operations per second \\
+        \plaintt{memory.max} & Maximum RAM (hard limit); processes may be killed if exceeded \\
+        \plaintt{memory.min} & minimum RAM guaranteed to the group, protected from reclaim \\
+        \hline
+    \end{tabularx}
+    \caption{Some cgroup v2 controllers.}
+    \label{tab:cgroup_files}
+\end{table}
+
+\vspace{-2em}
+
+\section{Network Namespaces} \label{sec:net_ns}
+
+Every container needs a network, and the isolation of the network stack is obtained with the network namespace. The inspiration comes directly from Chapter~\ref{ch:networking}: the interfaces, addresses, routes and ports described there are exactly the resources that a network namespace gives to each container. This section first reviews the virtual interfaces that Linux offers to connect namespaces, then learns to read the output of \texttt{ip addr}, and finally builds, by hand, networks of namespaces.
+
+\subsection{Virtual Network Interfaces} \label{sec:virtual_interfaces}
+
+Linux supports many types of virtual network interfaces. Among them, some are particularly relevant to containers, as highlighted below.
+
+\vspace{-0.5em}
+
+{
+\footnotesize
+\begin{multicols}{5}
+\begin{itemize}[noitemsep, leftmargin=*, rightmargin=-1em]
+    \item \ttfamily{amt}
+    \item \ttfamily{bareudp}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{bond}}
+    \item \ttfamily{bond\_slave}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{bridge}}
+    \item \ttfamily{bridge\_slave}
+    \item \ttfamily{dsa}
+    \item \ttfamily{dummy}
+    \item \ttfamily{erspan}
+    \item \ttfamily{geneve}
+    \item \ttfamily{gre}
+    \item \ttfamily{gretap}
+    \item \ttfamily{gtp}
+    \item \ttfamily{ifb}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{ipip}}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{ipoib}}
+    \item \ttfamily{ipvlan}
+    \item \ttfamily{ipvtap}
+    \item \ttfamily{macsec}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{macvlan}}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{macvtap}}
+    \item \ttfamily{netdevsim}
+    \item \ttfamily{nlmon}
+    \item \ttfamily{rmnet}
+    \item \ttfamily{sit}
+    \item \ttfamily{team}
+    \item \ttfamily{team\_slave}
+    \item \ttfamily{vcan}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{veth}}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{vlan}}
+    \item \ttfamily{vrf}
+    \item \ttfamily{vti}
+    \item \ttfamily{vxcan}
+    \item[\textcolor{orange}{\textbullet}] \ttfamily{\textcolor{orange}{vxlan}}
+    \item \ttfamily{wwan}
+\end{itemize}
+\end{multicols}
+}
+
+\begin{minipage}{0.58\textwidth}
+    \subsubsection{Bridge}
+
+A \textbf{bridge} is a software switch that connects different VMs or containers: all interfaces attached to it share the same Layer 2 segment. On a typical host, the bridge connects these interfaces to the physical Ethernet interface, providing access to the external network through the host's routing. \cref{fig:bridge} shows a bridge connecting container or VM interfaces to the host's network.
+
+\bigskip
+
+\subsubsection{TAP and TUN}
+
+    The two interfaces look alike but work at different layers. A \textbf{TAP} interface works at layer 2 and exchanges Ethernet frames: it is used to connect VMs, since a software application (QEMU-KVM) listens on it while the other end, \texttt{vnet0}, is attached to the bridge. A \textbf{TUN} interface works at layer 3 and exchanges IP packets: it is used by applications such as VPNs, which read the packets from the interface, process them and send them out again.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.4\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/immagine 7.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Bridge connection.}
+    \label{fig:bridge}
+
+    \vspace{1em}
+    \includegraphics[width=\textwidth]{assets/immagine 8.png}
+
+    \vspace{0.5em}
+
+    \includegraphics[width=\textwidth]{assets/immagine 9.png}
+    \captionof{figure}{\small TAP and TUN interfaces.}
+    \label{fig:tap_tun}
+\end{minipage}
+
+\begin{minipage}{0.58\textwidth}
+
+\vspace{-1.5em}
+
+\subsubsection{Veth}
+
+A \textbf{veth} (virtual Ethernet) device is created as a \emph{pair} of interconnected interfaces, behaving like the two ends of a virtual cable: whatever enters one end exits from the other. Since each end can be placed in a different network namespace, veth pairs are commonly used to connect containers directly to each other or to a bridge on the host.
+
+\bigskip
+
+\subsubsection{Macvlan}
+
+A \textbf{macvlan} interface allows multiple namespaces to share a single physical interface, each receiving its own virtual interface (e.g., \texttt{macv1}, \texttt{macv2}) with a distinct MAC address. This makes containers appear as separate machines on the external network, each with its own identity.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.4\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/immagine 10.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Veth interfaces.}
+    \label{fig:veth}
+
+    \vspace{0.7em}
+    \includegraphics[width=\textwidth]{assets/immagine 11.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Macvlan interfaces.}
+    \label{fig:macvlan}
+\end{minipage}
+
+\vspace{-2em}
+
+\subsubsection{VLAN and VXLAN}
+
+A \textbf{VLAN} separates traffic by adding to the Ethernet frame the 802.1Q tag, which contains, among other fields, the VLAN ID; each container can have a different one. A \textbf{VXLAN} (Virtual Extensible LAN) pushes this idea further: a normal Ethernet frame is encapsulated into a UDP packet, with its own outer headers, so that it can travel across an uncontrolled network between two hosts, whose routing delivers it to the right machine. This is the mechanism used to connect containers living on different hosts, and a realistic implementation of it is found in Kubernetes network plugins.
+
+\vspace{-0.5em}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.75\textwidth]{assets/immagine 12.png}
+    \caption{An Ethernet frame with the 802.1Q tag, and a VXLAN packet, in which the original frame is wrapped by an outer Ethernet header, an IP header, a UDP header and a VXLAN header.}
+    \label{fig:vxlan_frame}
+\end{figure}
+
+\vspace{-1.2em}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.74\textwidth]{assets/immagine 13.png}
+    \caption{VXLAN between two hosts: the traffic of containers crosses an uncontrolled network}
+    \label{fig:vxlan_hosts}
+\end{figure}
+
+\vspace{-0.6em}
+
+In the outer header the destination and source MAC are those of the machines hosting the destination and the source container, while the inner header carries the addresses of the containers themselves.
+
+\subsection{Reading the \texttt{ip addr} Command} \label{sec:ip_addr_cmd}
+
+The command \texttt{ip addr} lists the interfaces of the current network namespace. The first one is always the loopback, which allows internal communication with local services (for diagnostics, troubleshooting, or name resolution).
+
+\begin{codeblock}[language=bash, numbers=none, xrightmargin=-1em]
+1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN group default qlen 1000
+   link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00
+2: ptp-veth-one@ptp-veth-two: <BROADCAST,MULTICAST,M-DOWN>
+   mtu 1500 qdisc noop state DOWN group default qlen 1000
+   link/ether f6:95:31:21:19:ea brd ff:ff:ff:ff:ff:ff
+\end{codeblock}
+
+The second example is one end of a veth pair, and the meaning of each field is the following:
+
+\begin{itemize}[noitemsep]
+    \item \texttt{\char"0023\ number}: (1 and 2 in the examples) the unique interface ID;
+    \item \texttt{ptp-veth-one@ptp-veth-two}: the interface names at the two ends of the cable  \texttt{@};
+    \item \texttt{BROADCAST,MULTICAST}: the interface supports broadcast and multicast;
+    \item \texttt{mtu 1500}: the maximum transmission unit supported;
+    \item \texttt{qdisc noop}: the queueing discipline of the scheduler is \emph{none};
+    \item \texttt{state DOWN}: the interface is not connected; to bring it up, \texttt{ip link set dev <name> up} must be issued on both sides of the cable;
+    \item \texttt{group default}: the interface belongs to the ``default'' group;
+    \item \texttt{qlen 1000}: the maximum length of the transmission queue;
+    \item \texttt{link/ether}: the MAC address of the interface, and the broadcast address.
 \end{itemize}
 
-These propagation modes provide flexibility for advanced scenarios, allowing certain filesystem changes to be visible across multiple namespaces while others remain strictly isolated.
+\subsection{Interfaces and Namespaces in Practice} \label{sec:netns_practice}
 
-% --- COMPARISON BETWEEN VMS AND CONTAINERS ---
-\section{Differences Between VMs and Containers}
+\subsubsection{What a Network Namespace Isolates}
 
-Virtual Machines (VMs) and Containers are both technologies that provide isolation and resource management, but they achieve these goals through fundamentally different approaches, resulting in distinct advantages and trade-offs.
+A network namespace isolates the networking resources of the system: network devices, the IPv4 and IPv6 protocol stacks, port numbers (sockets), IP routing tables, firewall rules and the \texttt{/proc/net} and \texttt{/sys/class/net} directories. The network namespace is so important that the \texttt{ip} command itself can manage it, with the \texttt{ip netns} subcommand.
 
-\begin{definitionblock}[Container]
-A container is a lightweight and portable environment that encapsulates an application together with its necessary dependencies, all running atop the host operating system’s kernel instead of a separate guest OS.
-\end{definitionblock}
+\subsubsection{The \texttt{/run} File System}
 
-\textbf{Virtual Machines (VMs)} offer full hardware emulation, including their own operating systems and kernels. This allows VMs to provide strong isolation between different workloads, as each VM operates independently of the host and other VMs. VMs are ideal for scenarios requiring complete isolation and the ability to run different operating systems on the same physical hardware. However, this level of isolation comes at the cost of higher resource consumption and longer startup times, as each VM duplicates the overhead of an entire operating system.
+The \texttt{/run} directory lets applications store the data they need at runtime (process IDs, socket information, lock files). It matters here because \texttt{ip netns} creates, under it, the files corresponding to the namespaces, so it must be writable and private to the user namespace of the exercises. This is why a \texttt{tmpfs} is mounted on it.
 
-\textbf{Containers}, in contrast, share the host operating system's kernel, providing a much more lightweight form of isolation. Containers encapsulate only the application and its dependencies, avoiding the need to replicate the entire OS. This results in significantly lower resource usage and faster startup times, making containers highly efficient for deploying microservices and cloud-native applications. Containers can be easily scaled and managed, fitting seamlessly into modern DevOps practices and continuous deployment pipelines.
+\bigskip
 
-Furthermore, containers offer greater portability across different environments, as they bundle all necessary components to run the application consistently from development to production. This consistency reduces the "it works on my machine" problem and streamlines the deployment process.
+\begin{minipage}{0.57\textwidth}
+\subsubsection{Internet Access Without Privileges}
 
-In summary, while \textbf{VMs} are suited for applications requiring full isolation and diverse operating systems, \textbf{containers} excel in environments demanding high efficiency, rapid scaling, and portability. The choice between VMs and containers depends on the specific requirements of the workload, balancing the need for isolation against resource efficiency and deployment flexibility.
+The namespaces created so far can communicate with each other but cannot access the Internet. In an unprivileged environment, outgoing traffic must be handled by the host as if it had been generated by the user, who lacks the privileges required to configure routing or NAT. Several user-space tools provide this functionality, including VPNKit, \plaintt{vde\_plug}, and \plaintt{slirp4netns}. The latter connects a TUN/TAP device inside the namespace to a user-space network stack, which translates packets into ordinary socket calls made on behalf of the user.
+\end{minipage}
+\hfill
+\begin{minipage}{0.4\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/netns_internet.png}
+    \captionof{figure}{Unprivileged internet access via \texttt{slirp4netns} and \texttt{TUN0}.}
+\end{minipage}
 
-\begin{definitionblock}[Virtual Machine vs. Container]
-Virtual Machines provide complete hardware virtualization with their own operating systems, offering strong isolation but higher resource usage. Containers share the host OS kernel, delivering lightweight and efficient process-level isolation suitable for scalable and portable applications.
-\end{definitionblock}
+\newpage
 
-\section{Mount Namespace Propagation}
+\subsubsection{Exercise One: Connecting Two Namespaces Directly}
 
-The Mount namespace is closely related to container security and convenience. It isolates mount points, meaning a container’s filesystem changes do not affect the host or other containers. Linux also defines mountpoint propagation modes such as \texttt{shared}, \texttt{slave}, \texttt{private}, and \texttt{unbindable}, indicating how changes in one namespace might (or might not) be reflected in others. This flexibility supports advanced scenarios where certain filesystem changes must be visible across namespaces while others remain isolated.
+\begin{minipage}{0.56\textwidth}
+
+In this exercise, we connect two isolated network namespaces using a virtual Ethernet (\texttt{veth}) pair, as illustrated in \cref{fig:exercise_one}. Once the link is configured within the same \texttt{/24} subnet, we will deploy and test a simple client-server service across the two environments. The listing below includes inline verification commands to validate the network state at each stage.
+\end{minipage}
+\hfill
+\begin{minipage}{0.4\textwidth}
+    \centering
+    \includegraphics[width=0.9\textwidth]{assets/immagine 14.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Direct \texttt{veth} connection between two network namespaces.}
+    \label{fig:exercise_one}
+\end{minipage}
+
+\begin{codeblock}[language=bash]
+# A new set of namespaces (~ a container); -f makes bash PID 1
+unshare -UrmpunT -f /usr/bin/bash
+# ip needs a private /run, and ps/lsns a fresh /proc
+mount -t tmpfs tmpfs /run
+mount -t proc proc /proc
+lsns                          # lists all active namespaces
+
+# Create the two network namespaces to connect
+ip netns add ns1
+ip netns add ns2
+ip netns list                 # or: lsns -t net
+
+# Create the veth pair: the @ notation in 'ip a' shows the link
+ip link add ptp-in1 type veth peer name ptp-in2
+ip -d link show type veth
+
+# Move one end into each namespace
+ip link set ptp-in1 netns ns1
+ip link set ptp-in2 netns ns2
+ip --all netns exec ip a      # run 'ip a' in every namespace
+
+# Assign an address (with the prefix!) and bring the interfaces up
+ip netns exec ns1 ip addr add 10.10.10.10/24 dev ptp-in1
+ip netns exec ns2 ip addr add 10.10.10.20/24 dev ptp-in2
+ip netns exec ns1 ip link set dev ptp-in1 up
+ip netns exec ns2 ip link set dev ptp-in2 up
+
+# The link is up and a route exists: ping works
+ip netns exec ns1 ip r
+ip netns exec ns1 ping 10.10.10.20
+\end{codeblock}
+
+The prefix length is not a detail. If the addresses are added without it, the interfaces come up but the namespace has no route to the other one: \plaintt{ip r} prints nothing and the ping fails. The \plaintt{/24} is what makes the kernel create the route to the connected network.
+
+To simulate a real service, \texttt{ns1} acts as the server and \texttt{ns2} as the client.
+
+\begin{codeblock}[language=bash]
+# ns1: a web server (Ctrl+Z, then 'bg', moves it to the background)
+ip netns exec ns1 python3 -m http.server 80
+# ns2: an HTTP request to it
+ip netns exec ns2 curl 10.10.10.10
+\end{codeblock}
+
+\subsubsection{Exercise Two: Connecting Two Namespaces Through a Bridge}
+
+\begin{minipage}{0.5\textwidth}
+    A direct cable does not scale to many containers, so the second exercise connects the two namespaces \emph{indirectly}, through a bridge \texttt{br0} (address \texttt{10.10.10.1/24}) in the outer namespace. Each namespace owns the inner end of a veth pair (\texttt{ptp-in1}, \texttt{ptp-in2}), while the outer ends (\texttt{ptp-out1}, \texttt{ptp-out2}) are attached to the bridge. This is, in miniature, what a container engine does on a host.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.47\textwidth}
+    \centering
+    \figph[0.91\textwidth]{assets/exercise_two.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{\small Two ns connected through a bridge.}
+    \label{fig:exercise_two}
+\end{minipage}
+
+\begin{codeblock}[language=bash, xrightmargin=-1em]
+# 1. Create and configure the virtual bridge acting as a switch
+ip link add br0 type bridge       # create the L2 bridge device
+ip addr add 10.10.10.1/24 dev br0 # assign gateway/host IP to the bridge
+ip link set br0 up                # bring the bridge interface up
+
+# 2. Create two veth pairs (one for each namespace)
+ip link add ptp-in1 type veth peer name ptp-out1
+ip link add ptp-in2 type veth peer name ptp-out2
+
+# 3. Move the inner ends inside their respective network namespaces
+ip link set ptp-in1 netns ns1
+ip link set ptp-in2 netns ns2
+
+# 4. Plug the outer ends into the bridge and activate them
+ip link set ptp-out1 master br0   # attach outer end 1 to br0
+ip link set ptp-out2 master br0   # attach outer end 2 to br0
+ip link set ptp-out1 up           # bring outer end 1 up
+ip link set ptp-out2 up           # bring outer end 2 up
+
+# 5. Assign IPs and bring up ptp-in1/ptp-in2 inside ns1/ns2 (as in Ex. 1)
+# ...
+\end{codeblock}
+
+\section{Container Engines and Runtimes in Practice} \label{sec:engines_practice}
+
+\subsection{From \texttt{unshare} to an OCI Runtime} \label{sec:oci_runtime}
+
+Everything built manually with \texttt{unshare} can be delegated to an OCI runtime, such as \texttt{crun}. An \bfit{OCI runtime} is code that executes container images compliant with the OCI Image specification, according to the OCI Runtime specification. It provides two things: \emph{isolation}, using namespaces and cgroups, and \emph{interoperability}, since containers can be built and run across different platforms and environments. The main operations of \texttt{crun} are the following.
+
+\vspace{-0.5em}
+
+\begin{table}[H]
+    \centering
+    \small
+    % \renewcommand{\arraystretch}{1.25}
+    \begin{tabular}{|l|l|}
+        \hline
+        \textbf{Command} & \textbf{Action} \\
+        \hline
+        \plaintt{crun run} & create and start a container \\
+        \plaintt{crun pause} / \plaintt{resume} & suspend and resume the container \\
+        \plaintt{crun kill} & send a signal to the container \\
+        \plaintt{crun delete} & delete the container \\
+        \plaintt{crun list} & list the containers \\
+        \plaintt{crun spec} & generate a configuration file (\plaintt{config.json}) \\
+        \hline
+    \end{tabular}
+    \caption{Main operations of the \texttt{crun} runtime.}
+    \label{tab:crun_ops}
+
+\vspace{-0.5em}
+\end{table}
+
+\subsection{Podman} \label{sec:podman}
+
+\textbf{Podman} is a container engine for single-node container projects (no orchestration), for developing, building and running containerized applications. It is as simple to use as Docker and has the same command line interface (\texttt{podman run}, \texttt{podman ps}, \texttt{podman build} ..., as shown in \cref{tab:podman_cmds}), it interacts cleanly with \texttt{systemd}, so that containers can be started at boot and managed like system services, and it offers an out-of-the-box \textbf{rootless mode}: containers run as ordinary users, and there is no central daemon with elevated privileges. Its configuration lives in \plaintt{/etc/containers} (system-wide) and \plaintt{\textasciitilde/.config/containers} (per-user overrides).
+
+\vspace{-0.5em}
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabular}{|l|l|}
+        \hline
+        \textbf{Command} & \textbf{Action} \\
+        \hline
+        \plaintt{podman ps (--all)} & list the running (and the stopped) containers \\
+        \plaintt{podman run (-it --rm)} & run a container (interactive mode, remove at the end) \\
+        \plaintt{podman stop <name/id>} & stop a running container \\
+        \plaintt{podman start <name/id>} & start a stopped container \\
+        \plaintt{podman rm <name/id>} & remove a stopped container (possible data loss) \\
+        \plaintt{podman images} & list the available container images \\
+        \plaintt{podman image rm <image>} & remove an image \\
+        \plaintt{podman exec <name/id> <cmd>} & execute a command in a running container \\
+        \plaintt{podman kube <command>} & interact with Kubernetes objects \\
+        \hline
+    \end{tabular}
+    \caption{Commonly used Podman commands.}
+    \label{tab:podman_cmds}
+\end{table}
+
+\vspace{-1.75em}
+
+\subsubsection{Volumes}
+
+\vspace{-0.25em}
+
+Since the writable layer of a container disappears with it, persistent or shared data go into volumes. A \textbf{host volume} mounts a directory of the host with the option \plaintt{--volume HOST-DIR:CONTAINER-DIR}. On systems with SELinux two suffixes are available: \plaintt{z} labels the content as \emph{shared} among multiple containers, \plaintt{Z} as \emph{private} and unshared.
+
+\begin{codeblock}[language=bash, numbers=none]
+podman run --volume /host/data:/container/data:Z -it ubuntu bash
+\end{codeblock}
+
+\textbf{Named volumes} are instead managed entirely by Podman, which decouples the container data from specific host paths and makes it portable between environments.
+
+\begin{codeblock}[language=bash, numbers=none]
+podman volume create webdata
+podman run --volume webdata:/data -it ubuntu bash
+# where does Podman store the data?
+podman volume inspect --all | jq ".[].Mountpoint"
+\end{codeblock}
+
+\subsubsection{Ports}
+
+\vspace{-0.25em}
+
+A service in a container is reached from the host by publishing its port with \plaintt{-p HOST-PORT:CONTAINER-PORT}, for instance to expose a web server on \texttt{localhost}. As seen in the networking chapter, an unprivileged user cannot bind the well-known ports, so unprivileged alternatives are used instead (8080 for 80, 8443 for 443).
+
+\subsection{CRI-O} \label{sec:crio}
+
+\textbf{CRI-O} is a container engine designed specifically for Kubernetes: it implements the CRI and has little use outside it, and its compatibility with Docker is limited. Instead of Docker-like commands, it is operated with the tool \texttt{crictl}. Its configuration is stored in \plaintt{/etc/crio}, while \plaintt{/etc/cni} holds the network configuration, with standard support for different network plugins (such as Flannel, Calico or Weave), which will be the topic of the chapters on Kubernetes networking.
+
+\subsection{Exposing Devices: the Container Device Interface} \label{sec:cdi}
+ 
+The \textbf{Container Device Interface (CDI)} is a specification that lets container runtimes support third-party devices (e.g., GPUs) through the abstract notion of a \emph{device as a resource}. Its scope is limited to making containers \emph{device aware}: it does not perform any resource management. 
+
+In principle, passing a device to a container seems as simple as exposing its device node. In practice, however, additional configuration is required:
+ 
+\begin{itemize}
+    \item exposing more than one device node;
+    \item mounting files from the runtime namespace;
+    \item hiding some entries of \texttt{/proc};
+    \item performing compatibility checks (can this container run on this device?);
+    \item performing runtime-specific operations (e.g., VM-based versus Linux container-based runtimes);
+    \item performing device-specific operations (e.g., scrubbing the memory of a GPU).
+\end{itemize}
+ 
+Before CDI, every vendor had to provide different plugins for different runtimes, or even contribute vendor-specific code directly to the runtimes. The specification aims at converging from this situation to a single, standard way of describing a device.
+ 
+\subsubsection{Naming and Configuration}
+ 
+To avoid conflicts between vendors, a device is identified by a \bfit{Fully Qualified Name} (FQN) of the form \plaintt{vendor.com/class=unique\_name}. The devices and their properties are described in JSON or YAML files placed in \plaintt{/etc/cdi} (persistent) or \plaintt{/var/run/cdi} (temporary); which of the two is used depends on the runtime configuration. These folders are usually filled by vendor tools, and the FQNs are then passed to the runtime through the options of the container engine.
+ 
+\begin{codeblock}[language=bash, numbers=none]
+# Generate the CDI file for the NVIDIA GPUs of the machine
+nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+# Give a container access to a device by its fully qualified name
+podman run --device vendor.com/class=unique_name <image>
+\end{codeblock}
+ 
+\begin{exampleblock}[Running a large language model on GPUs]
+    The following commands run the \plaintt{ollama} server with all the GPUs exposed through CDI (\plaintt{nvidia.com} is the vendor, \plaintt{gpu} the class and \plaintt{all} the name), and then execute a model.
+    \vspace{-0.5em}
+    \begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.5em, xrightmargin=-1em]
+podman run --device nvidia.com/gpu=all -v ~/AI/ollama:/root/.ollama
+  -p 11434:11434 --security-opt=label=disable --name ollama ollama/ollama
+ 
+podman exec -it ollama ollama run gemma:7b
+    \end{codeblock}
+    \vspace{-0.5em}
+    The option \plaintt{--device nvidia.com/gpu=all} exposes all the GPUs, \plaintt{-v} mounts a host directory to keep the downloaded models, \plaintt{-p} publishes the port of the server, and \plaintt{--security-opt=label=disable} disables SELinux labeling for compatibility. The second command runs the \plaintt{gemma:7b} model inside the running container.
+\end{exampleblock}
+ 
+\begin{tipsblock}[Checking that the GPU is really used]
+    Since a container is an ordinary process of the host, its use of the GPU is visible from the host itself with \plaintt{nvidia-smi}.
+\end{tipsblock}
+ 
+\subsection{YAML in a Nutshell} \label{sec:yaml}
+ 
+From now on, containers and clusters are described in \textbf{YAML}, so it is worth knowing a few rules. It supports strings, numbers, booleans, lists, dictionaries, and multi-line strings, whose behavior depends on two indicators: \plaintt{|} and \plaintt{>}.
+ 
+\begin{codeblock}[language=bash, numbers=none]
+---
+a_string: "string"
+a_float: 3.14159
+a_int: 3
+a_bool: true
+a_bool2: no               # also a boolean
+a_list:
+  - s1
+  - s2
+a_dict:
+  key: value
+  list: [a, b, c]
+  sub_dict:
+    a_int: 1
+    a_string: "a pear tree"
+bar_a: |                  # keeps the new lines, one at the end
+  this is not a normal string it
+  spans more than one line
+bar_d: |-                 # keeps the new lines, none at the end
+  ...
+bar_b: >                  # folds the new lines, one at the end
+  ...
+bar_c: >-                 # folds the new lines, none at the end
+  ...
+\end{codeblock}
+ 
+A YAML document is equivalent to JSON, and a few lines of Python are enough to convert one into the other (the command-line tool \texttt{yq} does the same).
+ 
+\begin{codeblock}[language=Python, numbers=none]
+#!/usr/bin/env python
+import json
+import yaml
+import sys
+with open(sys.argv[1]) as f:
+    print(json.dumps(yaml.load(f, Loader=yaml.SafeLoader), indent=2))
+\end{codeblock}
+ 
+ 
+\section{Sharing Data Between Containers} \label{sec:sharing_data}
+ 
+Host volumes and named volumes (\cref{sec:podman}) make data persist, or be shared with the host. Kubernetes adds volumes whose lifetime is tied to a group of containers, which is what allows cooperating containers to exchange data. This section introduces the simplest of them, \texttt{emptyDir}, and uses it in a first example of \textbf{Pod}, the unit of deployment of Kubernetes, which is the subject of the next chapter.
+ 
+\subsection{EmptyDir Volumes} \label{sec:emptydir}
+ 
+An \bfit{emptyDir} volume provides temporary storage within the lifecycle of a Pod. It is initially empty, and all the containers of the Pod can read and write the same files in it. Its data survive the crash of a container, but not the termination of the Pod or its rescheduling on another node. 
+
+Two further considerations follow from this: the volume is \emph{node-local}, being tied to the node where the Pod is scheduled, and its performance depends on the underlying storage medium and on the configuration of the node; setting \plaintt{medium: Memory} makes it memory-backed, and thus high-performance.
+
+\smallskip
+
+The typical uses are temporary data storage (scratch space, caching), communication between containers of the same Pod, and high-performance storage when memory-backed. Common applications are data processing pipelines, machine learning, web applications and database systems.
+ 
+\subsection{A First Pod: Two Containers Sharing a Socket} \label{sec:first_pod}
+ 
+In this example a Pod runs two containers, a server and a client, which exchange messages through a Unix domain socket created in an \texttt{emptyDir} volume.
+ 
+\subsubsection{The Pod Definition}
+ 
+The Pod is described in YAML. Both containers use the same image and mount two volumes: \plaintt{py-sources}, a \plaintt{hostPath} volume exposing the directory of the node that holds the Python scripts, and \plaintt{data-sharing}, the \plaintt{emptyDir} where the socket will live. The \plaintt{securityContext} relaxes the SELinux confinement of the containers (compare with \plaintt{--security-opt=label=disable} in the previous section).
+ 
+\begin{codeblock}[language=bash, numbers=none]
+apiVersion: v1
+kind: Pod
+metadata:
+  name: my-pod
+spec:
+  containers:
+  - name: server
+    image: python:3.11.6-alpine
+    command: ["sh", "-c", "python /opt/server.py"]
+    volumeMounts:
+    - mountPath: /opt/
+      name: py-sources
+    - mountPath: /workdir/
+      name: data-sharing
+  - name: client
+    image: python:3.11.6-alpine
+    command: ["sh", "-c", "python /opt/client.py"]
+    volumeMounts:
+    - mountPath: /opt/
+      name: py-sources
+    - mountPath: /workdir/
+      name: data-sharing
+  volumes:
+  - name: data-sharing
+    emptyDir: {}
+  - hostPath:
+      path: path-to-scripts-folder
+      type: Directory
+    name: py-sources
+  # disable security context
+  securityContext:
+    seLinuxOptions:
+      type: spc_t
+\end{codeblock}
+ 
+\subsubsection{Server and Client}
+ 
+A Unix domain socket (\texttt{AF\_UNIX}) is identified by a path in the file system instead of an IP address and a port. Placing it in the shared volume means that only the containers mounting that volume can reach it. The server removes any stale socket file, binds the socket, waits for a connection and answers every message; the client connects, sends a message and prints the reply.
+ 
+\begin{codeblock}[language=Python, numbers=none]
+# server.py
+import socket
+import os
+socket_name = "/workdir/application.socket"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.remove(socket_name)
+except OSError:
+    pass
+s.bind(socket_name)
+s.listen(1)
+conn, addr = s.accept()
+while True:
+    data = conn.recv(1024)
+    if data:
+        print('Received from client: ', data)
+        data = b'hello client!'
+        conn.send(data)
+    else:
+        break
+conn.close()
+\end{codeblock}
+ 
+\begin{codeblock}[language=Python, numbers=none]
+# client.py
+import socket
+socket_name = "/workdir/application.socket"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(socket_name)
+s.send(b'Hello, server!')
+data = s.recv(1024)
+s.close()
+print('Received from server: ' + repr(data))
+\end{codeblock}
+ 
+ 
+\begin{tipsblock}[Take-home messages]
+    A container is an ordinary process to which the kernel gives a private view of the system (namespaces) and a limited share of its resources (cgroups), with capabilities restricting what it may do; no kernel ``container object'' exists. Engines (Docker, Podman, CRI-O) accept user requests and delegate the creation of the process to an OCI runtime, and Kubernetes talks to them through the CRI. Network namespaces are connected through virtual interfaces, in particular veth pairs and bridges, and the same ideas, scaled across hosts with VXLAN, are the foundation of pod networking. Because the application is PID 1 of its namespace, it must reap its children, or delegate this task to an init system. Devices such as GPUs are exposed to containers by naming them through CDI, and containers of the same Pod can exchange data through shared volumes such as \plaintt{emptyDir}.
+\end{tipsblock}

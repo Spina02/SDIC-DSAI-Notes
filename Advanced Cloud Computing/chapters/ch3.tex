@@ -1,0 +1,548 @@
+% Figure placeholder: includes the image if the file exists, otherwise draws a labelled box
+\providecommand{\figph}[2][\linewidth]{%
+  \IfFileExists{#2}{\includegraphics[width=#1]{#2}}{%
+    \fbox{\parbox[c][4cm][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small\ttfamily\detokenize{#2}\\[3pt]\rmfamily\itshape (figure to be added)}}}}
+
+\chapter{Kubernetes: Setup and Basics} \label{ch:kubernetes_basics}
+
+\vspace{-1em}
+
+The previous chapter showed how a single container is obtained from kernel features and how an engine runs it on one host. \bfit{Kubernetes} (K8s) is an open source system that automates deployment, scaling and management of containerized applications across many hosts. This chapter builds a small cluster in a realistic environment (VMs driven by libvirt and created with Vagrant), installs Kubernetes on it, shows how to interact with the cluster through \texttt{kubectl}, and runs the first Pods.
+
+\section{A Realistic Deployment Environment} \label{sec:k8s_env}
+
+A production cluster is made of many machines. To reproduce one on a single workstation, each node of the cluster is a virtual machine: KVM and QEMU provide the virtualization, libvirt the management layer, and Vagrant the automation of the creation of the VMs.
+
+\subsection{QEMU/KVM} \label{sec:qemu_kvm}
+
+\vspace{-1em}
+
+\begin{minipage}{0.52\textwidth}
+\subsubsection{Anatomy of a KVM Guest}
+
+A virtual machine running on KVM is the result of the cooperation of several components.
+
+\begin{itemize}
+\item The \textbf{KVM guest} contains the applications, the guest kernel (file system, block devices, drivers), and the vCPUs, each of which is a thread of the host executing the instructions of the guest as if it were a physical CPU. 
+
+\item \textbf{QEMU} runs in the user space of the host: it emulates the hardware that KVM does not provide (I/O devices, network cards, disk controllers, virtual BIOS/UEFI) and uses dedicated I/O threads to serve the requests of the guest without blocking the vCPUs; only one thread at a time can execute QEMU code, because of the \texttt{qemu\_mutex}.
+\end{itemize}
+\end{minipage}%
+\hfill
+\begin{minipage}{0.45\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/immagine 27.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{Architecture of a VM running on KVM and QEMU.}
+    \label{fig:qemu_kvm}
+\end{minipage}
+
+\vspace{-0.75em}
+
+\subsubsection{The KVM Module and the Host}
+
+KVM is the kernel module \texttt{kvm.ko}, which exploits hardware extensions such as Intel VT-x or AMD-V to switch efficiently between host and guest execution. When the guest attempts a privileged operation (e.g., accessing a virtual device), KVM intercepts it through a \texttt{vmexit} and delegates the task to QEMU, which emulates it in software. The Linux kernel of the host manages the physical resources (CPUs, memory, storage, network) and directs to the physical devices the I/O requested by QEMU on behalf of the guest.
+
+\subsubsection{From Virtual Machines to Kubernetes Nodes}
+
+In Kubernetes, each VM is a node running \texttt{kubelet} and \texttt{kube-proxy}; its vCPUs provide compute capacity, while its virtual disks can back persistent volumes. This adds another layer of isolation.
+
+\subsection{libvirt and virsh} \label{sec:libvirt}
+
+\textbf{libvirt} is a unified API and management framework that abstracts the details of the different virtualization technologies it supports: KVM, LXC, OpenVZ, UML, Xen, ESX and others.
+
+\begin{minipage}{0.5\textwidth}
+Tools built on it work identically across hypervisors. \texttt{virsh} is its command-line interface, used to start, stop, configure and monitor VMs without a graphical interface (e.g., \texttt{virsh list --all}, \texttt{virsh start <vm>}). \texttt{virt-manager} offers a graphical front end, while platforms such as \textbf{OpenStack} (an IaaS framework made of services such as Nova for compute, Neutron for networking and Cinder for storage) and \textbf{oVirt} (an enterprise management platform for KVM, similar to VMware vSphere) manage whole data centres.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.47\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{assets/immagine 28.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{The libvirt ecosystem.}
+    \label{fig:libvirt}
+\end{minipage}
+
+\subsubsection{A Virtual Network for the Cluster}
+
+The nodes of the cluster are attached to a virtual network defined in XML. The network below, \texttt{kub-devel}, works in NAT mode: the VMs reach the outside world through the host (using ports from 1024 to 65535) without being exposed directly, as seen in \cref{sec:nat}. The host takes the address \texttt{192.168.133.1} and a DHCP server hands out the remaining addresses.
+
+\begin{codeblock}[language=XML, numbers=none]
+<network>
+    <name>kub-devel</name>
+    <forward mode='nat'>
+        <nat>
+            <port start='1024' end='65535'/>
+        </nat>
+    </forward>
+    <ip address='192.168.133.1' netmask='255.255.255.0'>
+        <dhcp>
+            <range start='192.168.133.2' end='192.168.133.29'/>
+        </dhcp>
+    </ip>
+</network>
+\end{codeblock}
+
+\subsection{Vagrant} \label{sec:vagrant}
+
+\textbf{Vagrant} simplifies the creation and management of virtual development environments: the whole environment is described in a file, the \texttt{Vagrantfile} (written in Ruby), so that everybody running it gets the same machines. The workflow consists of installing a provider (here, libvirt), writing the Vagrantfile, starting the VM (\texttt{vagrant up}), connecting to it (\texttt{vagrant ssh}), provisioning it and, finally, destroying it (\texttt{vagrant destroy}).
+
+\subsubsection{The Vagrantfile}
+
+The Vagrantfile below defines the nodes of the cluster from a list of hostnames and IP addresses (a second node can be enabled by uncommenting its line). All of them use a Fedora 41 cloud image, 2 GB of memory and 2 CPUs, are attached to the \texttt{kub-devel} network, and are configured by a provisioning script that receives the address of the node. Note that the addresses of the nodes lie outside the DHCP range of the network, so they cannot come from the DHCP server.
+
+\begin{codeblock}[language=Ruby, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+servers = [
+  { :hostname => "k01", :ip => "192.168.133.80" },
+  # { :hostname => "k02", :ip => "192.168.133.81" },
+]
+Vagrant.configure("2") do |config|
+  config.vm.box = "fedora/41-cloud-base"
+  config.vm.provider :libvirt do |lv|
+    lv.qemu_use_session = false
+    lv.memory = 2048
+    lv.cpus = 2
+  end
+  servers.each do |conf|
+    config.vm.define conf[:hostname] do |node|
+      node.vm.hostname = conf[:hostname]
+      node.vm.synced_folder ".", "/vagrant", disabled: true
+      node.vm.network :private_network,
+                      :libvirt__network_name => 'kub-devel'
+      node.vm.provision :shell,
+                        :path => './bash_provisioning.sh',
+                        :args => [ conf[:ip] ]
+    end
+  end
+end
+\end{codeblock}
+
+\section{Setting Up the Cluster} \label{sec:k8s_setup}
+
+\subsection{Preparing the Nodes} \label{sec:k8s_prepare}
+
+Before installing Kubernetes, each node requires a few kernel and system changes. The first step is to load two kernel modules: \texttt{overlay}, and \texttt{br\_netfilter}, which makes the traffic crossing the bridges visible to netfilter (and hence to the \texttt{iptables} rules used for services). Their loading is made permanent through a file in \texttt{/etc/modules-load.d}. Then, kernel parameters are set so that bridged traffic goes through \texttt{iptables} and the node forwards IP packets, and they are loaded at runtime. Finally, swap (here provided by zram) is disabled, and SELinux is set to permissive.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+# Load modules
+modprobe overlay
+modprobe br_netfilter    # enables netfilter to run on top of bridges
+# make load permanent
+cat << EOF | tee /etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+EOF
+# change kernel parameters
+cat << EOF | tee /etc/sysctl.d/k8s.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+EOF
+# load kernel parameters at runtime
+sysctl --system
+# disable zram (swap)
+touch /etc/systemd/zram-generator.config
+swapoff -a
+# set SELinux to permissive mode
+setenforce 0
+sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config
+\end{codeblock}
+
+\begin{warningblock}[SELinux in a production cluster]
+    Setting SELinux to permissive mode is a pragmatic choice for a laboratory environment: it prevents the security policy from interfering with the installation, but it removes a layer of protection and is not advisable in production.
+\end{warningblock}
+
+\vspace{-0.35em}
+
+\subsection{Installing the Packages} \label{sec:k8s_install}
+
+Kubernetes is installed from its own package repository. The \texttt{exclude} line is important: it prevents an ordinary system update from upgrading the cluster components by accident, and it is bypassed explicitly with \texttt{--disableexcludes} when installing them.
+
+\vspace{-0.2em}
+
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.5em, xrightmargin=-0.5em, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+# attention to exclude!!
+cat << EOF | tee /etc/yum.repos.d/kubernetes.repo
+[kubernetes]
+name=Kubernetes
+baseurl=https://pkgs.k8s.io/core:/stable:/v1.31/rpm/
+enabled=1
+gpgcheck=1
+gpgkey=https://pkgs.k8s.io/core:/stable:/v1.31/rpm/repodata/repomd.xml.key
+exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+EOF
+# utils
+dnf install iproute-tc wget vim bash-completion bat -y
+# CRI-O
+dnf install crio -y
+# real kube
+dnf install -y kubelet kubeadm kubectl --disableexcludes=kubernetes
+\end{codeblock}
+
+\vspace{-0.2em}
+
+Four components are installed: the container runtime CRI-O, to which the \texttt{kubelet} talks through the CRI (\cref{sec:stacks}); the \texttt{kubelet}, the agent running on every node; \texttt{kubeadm}, the tool that bootstraps the cluster; and \texttt{kubectl}, the command-line client.
+
+\vspace{-0.25em}
+
+\subsection{Initializing the Control Plane} \label{sec:k8s_init}
+
+The bridge network configured by default in CRI-O must be changed to the range chosen for the Pods of the cluster, \texttt{10.17.0.0/16}. Then CRI-O and the \texttt{kubelet} are started, and \texttt{kubeadm} creates the control plane of the cluster.
+
+\vspace{-0.2em}
+
+\begin{codeblock}[language=bash, numbers=none, xleftmargin=-0.5em, xrightmargin=-0.5em, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont, xrightmargin=-1em]
+sed -i 's/10.85.0.0\/16/10.17.0.0\/16/' /etc/cni/net.d/100-crio-bridge.conflist
+systemctl enable --now crio
+systemctl enable --now kubelet
+kubeadm init --pod-network-cidr=10.17.0.0/16
+# --services-cidr=10.96.0.0/12              (default)
+# --control-plane-endpoint 192.168.132.80   (needed for HA)
+\end{codeblock}
+
+\vspace{-0.2em}
+
+The option \texttt{--pod-network-cidr} defines the address range from which each node receives the subnet for its Pods (in the cluster of this chapter, the node \texttt{k01} gets \texttt{10.17.0.0/24}), while \texttt{--services-cidr} is the range of the virtual addresses of the services (by default, \texttt{10.96.0.0/12}). The option \texttt{--control-plane-endpoint} is needed to deploy a control plane in high availability.
+
+\begin{tipsblock}[Minikube]
+    \textbf{Minikube} creates a single-node cluster running on the local machine. It provides a hands-on environment for learning, and it is ideal for DevOps work and for experimenting without building the virtual infrastructure of this chapter.
+
+    \vspace{-0.3em}
+\end{tipsblock}
+
+\section{Interacting with the Cluster} \label{sec:k8s_interact}
+
+\subsection{Kubernetes Clients} \label{sec:k8s_clients}
+
+\begin{minipage}{0.5\textwidth}
+The standard client is \texttt{kubectl} (often used with the alias \texttt{k=kubectl}), complemented by the official tools \texttt{kubectx} and \texttt{kubens}, which switch between clusters and namespaces. Among the alternatives, \textbf{k9s} is a (non-official) cli dashboard, considered much more comfortable, while \textbf{OpenLens} is a graphical client for those who dislike command-line tools. The best practice is to control the cluster remotely from one's own PC.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.47\textwidth}
+    \centering
+    \figph[\textwidth]{assets/k9s.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{The k9s dashboard.}
+    \label{fig:k9s}
+\end{minipage}
+
+\medskip
+
+The command \texttt{kubectl version} reports the versions of the client and of the server; according to the slides, the client can differ from the server by up to three minor versions.
+
+\begin{codeblock}[language=bash, numbers=none]
+[root@k01 ~]# kubectl version
+Client Version: v1.37.2
+Kustomize Version: v5.8.1
+Server Version: v1.36.6
+
+[root@k01 ~]# kubectl get nodes
+NAME   STATUS   ROLES           AGE   VERSION
+k01    Ready    control-plane   40m   v1.31.3
+\end{codeblock}
+
+\subsection{Nodes: Labels, Annotations and Taints} \label{sec:k8s_nodes}
+
+The command \texttt{kubectl describe node k01} reports everything the cluster knows about a node. The most interesting fields are the following (the output is trimmed).
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{8.7}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+Name:         k01
+Roles:        control-plane
+Labels:       kubernetes.io/arch=amd64
+              kubernetes.io/hostname=k01
+              kubernetes.io/os=linux
+              node-role.kubernetes.io/control-plane=
+              node.kubernetes.io/exclude-from-external-load-balancers=
+Annotations:  kubeadm.alpha.kubernetes.io/cri-socket: unix:///var/run/crio/crio.sock
+              volumes.kubernetes.io/controller-managed-attach-detach: true
+Taints:       node-role.kubernetes.io/control-plane:NoSchedule
+Conditions:
+  Type           Status Reason                     Message
+  MemoryPressure False  KubeletHasSufficientMemory kubelet has sufficient memory available
+  DiskPressure   False  KubeletHasNoDiskPressure   kubelet has no disk pressure
+  PIDPressure    False  KubeletHasSufficientPID    kubelet has sufficient PID available
+  Ready          True   KubeletReady               kubelet is posting ready status
+PodCIDR:      10.17.0.0/24
+Capacity:     cpu: 2   memory: 2006628Ki   pods: 110
+\end{codeblock}
+
+\subsubsection{Labels and Annotations}
+
+\textbf{Labels} are key-value pairs that carry information about the node (architecture, operating system, hostname, role) and can be used to schedule Pods. \textbf{Annotations} are similar, but meant for third-party tools: here, for instance, the annotation tells that the \texttt{kubelet} reaches the container runtime through the socket of CRI-O, the CRI of the previous chapter.
+
+\subsubsection{Taints}
+
+\textbf{Taints} influence which Pods can run on a node. They depend on labels and on the conditions of the node (the memory, disk and PID pressure and the readiness reported above), and they have an effect on the Pods, which can be one of the following:
+
+\begin{itemize}[noitemsep]
+    \item \texttt{NoSchedule}: no new Pod is scheduled on the node, but those already running are not evicted;
+    \item \texttt{NoExecute}: Pods are evicted from the node, unless they tolerate the taint;
+    \item \texttt{PreferNoSchedule}: the scheduler tries to avoid the node (e.g., when it is under pressure), without forbidding it.
+\end{itemize}
+
+The taint of \texttt{k01} keeps ordinary Pods away from the control plane.
+
+\subsection{Cluster Components} \label{sec:k8s_components}
+
+The cluster is itself made of Pods, which are visible with \texttt{k get all -A} (trimmed output below):
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{8.5}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+NAMESPACE    NAME                             READY  STATUS   RESTARTS  AGE
+kube-system  pod/coredns-7c65d6cfc9-f482q     1/1    Running  0         53m
+kube-system  pod/coredns-7c65d6cfc9-xndxh     1/1    Running  0         53m
+kube-system  pod/etcd-k01                     1/1    Running  0         53m
+kube-system  pod/kube-apiserver-k01           1/1    Running  0         53m
+kube-system  pod/kube-controller-manager-k01  1/1    Running  0         53m
+kube-system  pod/kube-proxy-428rs             1/1    Running  0         53m
+kube-system  pod/kube-scheduler-k01           1/1    Running  0         53m
+
+NAMESPACE    NAME                TYPE       CLUSTER-IP   PORT(S)
+default      service/kubernetes  ClusterIP  10.96.0.1    443/TCP
+kube-system  service/kube-dns    ClusterIP  10.96.0.10   53/UDP,53/TCP,9153/TCP
+
+NAMESPACE    NAME                                DESIRED  CURRENT  READY
+kube-system  daemonset.apps/kube-proxy           1        1        1
+kube-system  deployment.apps/coredns             2/2      2        2
+kube-system  replicaset.apps/coredns-7c65d6cfc9  2        2        2
+\end{codeblock}
+
+\vspace{-1em}
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{Component} & \textbf{Role} \\
+        \hline
+        \plaintt{kube-apiserver} & API endpoint of the cluster \\
+        \plaintt{etcd} & database of the cluster state \\
+        \plaintt{kube-scheduler} & selects the node on which each Pod runs \\
+        \plaintt{kube-controller-manager} & keeps track of the status of the cluster \\
+        \plaintt{kube-proxy} & DaemonSet responsible for routing the services \\
+        \plaintt{coredns} & Deployment providing the internal DNS \\
+        \hline
+    \end{tabularx}
+
+    \vspace{-0.5em}
+
+    \caption{The main components of a Kubernetes cluster.}
+    \label{tab:k8s_components}
+\end{table}
+
+\vspace{-1em}
+
+The \texttt{kubelet} is not in the list because it is not a Pod: it runs as a system service on every node, and was enabled with \texttt{systemctl} during the installation.
+
+\subsection{Namespaces and Contexts} \label{sec:k8s_ns_ctx}
+
+\textbf{Namespaces} are like folders used to organize the objects of the cluster and to compartmentalize resources (multitenancy). Do not confuse them with the Linux namespaces of the previous chapter. The option \texttt{-n <namespace>} of \texttt{kubectl} selects one, and \texttt{-A} refers to all of them.
+
+A \textbf{context} is the context of the interaction with the API: it combines a cluster and a namespace. Setting a context avoids repeating the namespace in every command.
+
+\begin{codeblock}[language=bash, numbers=none]
+k config set-context my-context --namespace=my-namespace
+k config use-context my-context
+\end{codeblock}
+
+\subsection{Resources, Objects and kubectl} \label{sec:k8s_objects}
+
+\begin{definitionblock}[Resource and Object]
+  \begin{itemize}
+    \item A \textbf{resource} is an endpoint in the Kubernetes API that stores a collection of API objects of a certain kind. A resource is part of a declarative API, used by the Kubernetes client libraries and CLIs, or kubectl; it can lead to a \emph{custom resource}, an extension of the Kubernetes API.
+    
+    \item An \textbf{object} is a persistent entity in the Kubernetes system, a ``record of intent''. Once the object is created, Kubernetes constantly works to ensure that it exists: creating an object means telling the system what the workload of the cluster should look like, that is, the \emph{desired state} of the cluster.
+  \end{itemize}
+\end{definitionblock}
+
+Objects are therefore described declaratively, in YAML files, and created, updated and destroyed with the same commands. \cref{tab:kubectl_cmds} summarizes the ones used most.
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{Command} & \textbf{Action} \\
+        \hline
+        \plaintt{k get <resource> <obj>} & view objects (\plaintt{-o yaml} prints the full definition) \\
+        \plaintt{k describe <resource> <obj>} & more detailed information \\
+        \plaintt{k explain <resource>} & documentation of a resource (very useful) \\
+        \plaintt{k apply -f x.yaml} & create or update the objects of a file \\
+        \plaintt{k edit <resource> <obj>} & edit an object in place \\
+        \plaintt{k delete -f x.yaml} & delete the objects of a file \\
+        \hline
+        \plaintt{k logs <pod>} & standard output of the containers of a Pod \\
+        \plaintt{k exec -it <pod> -- bash} & open a shell in a Pod \\
+        \plaintt{k port-forward <pod> 8080:80} & connect a local port to a port of the Pod \\
+        \plaintt{k attach -it <pod>} & attach to the running process \\
+        \plaintt{k cp <pod>:<remote> <local>} & copy a file from a Pod \\
+        \plaintt{k get events} & events in the namespace \\
+        \plaintt{k top nodes} / \plaintt{k top pods} & metrics (only if the metrics API is installed) \\
+        \hline
+    \end{tabularx}
+    \caption{Commonly used \texttt{kubectl} commands (top) and debug (bottom).}
+    \label{tab:kubectl_cmds}
+\end{table}
+
+\vspace{-1em}
+
+Two aliases are handy: \texttt{kaf='kubectl apply -f'} and \texttt{kdelf='kubectl delete -f'}.
+
+\section{Running Pods} \label{sec:k8s_pods}
+
+\subsection{Deploying a Pod} \label{sec:k8s_deploy_pod}
+
+The \bfit{Pod} is the smallest deployable unit of Kubernetes: a group of one or more containers that share the same network namespace and can share volumes. The simplest possible Pod, running an nginx container, only requires a name (the namespace is optional, but often present).
+
+\begin{codeblock}[language=bash, numbers=none]
+# k apply -f pod.yaml
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nginx             # only required metadata:
+  namespace: default      # optional but often present
+spec:
+  containers:
+  - name: nginx
+    image: nginx
+\end{codeblock}
+
+\subsection{Inspecting a Pod: Checking the Deployment, Details and Logs} \label{sec:k8s_inspect_pod}
+
+Once applied, the Pod can be seen both from the cluster, with \texttt{k get pods -o wide} (which also reports the IP and the node), and from the node itself, with \texttt{crictl pods}, which shows it next to the Pods of the control plane, from the point of view of the container runtime.
+
+\vspace{-0.2em}
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+$ k get pods -o wide
+NAME    READY   STATUS    RESTARTS   AGE     IP          NODE
+nginx   1/1     Running   0          2m32s   10.17.0.4   k01
+
+@k01$ crictl pods
+POD ID   CREATED      STATE  NAME                      NAMESPACE
+2120d8   3 mins ago   Ready  nginx                     default
+1569aa   2 days ago   Ready  coredns-7c65d6cfc9-xndxh  kube-system
+ea6150   2 days ago   Ready  kube-proxy-428rs          kube-system
+\end{codeblock}
+
+\texttt{kubectl describe pod <name>} reports the node, the IP, the state of the container and the conditions of the Pod. The \textbf{events} at the end tell the story of its start: the scheduler assigns the Pod to the node, then the \texttt{kubelet} pulls the image and creates and starts the container:
+
+\vspace{-0.2em}
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{8.5}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+$ k describe pod nginx
+Name:             nginx
+Namespace:        default
+Node:             k01/192.168.121.81
+Status:           Running
+IP:               10.17.0.4
+Containers:
+  nginx:
+    Container ID:   cri-o://8afb722ef
+    Image:          nginx
+    State:          Running
+    Ready:          True
+    Restart Count:  0
+QoS Class:          BestEffort
+Events:
+  Type    Reason     Age  From               Message
+  Normal  Scheduled  13m  default-scheduler  Successfully assigned default/nginx to k01
+  Normal  Pulling    13m  kubelet            Pulling image "nginx"
+  Normal  Pulled     13m  kubelet            Successfully pulled image "nginx"
+  Normal  Created    13m  kubelet            Created container nginx
+  Normal  Started    13m  kubelet            Started container nginx
+\end{codeblock}
+
+The logs of the container are those that nginx writes on its standard output: its main process is PID 1 of the container, as seen in the previous chapter.
+
+\vspace{-0.2em}
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{8.5}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+$ k logs nginx
+2024/12/12 13:23:56 [notice] 1#1: using the "epoll" event method
+2024/12/12 13:23:56 [notice] 1#1: nginx/1.27.3
+2024/12/12 13:23:56 [notice] 1#1: built by gcc 12.2.0 (Debian 12.2.0-14)
+2024/12/12 13:23:56 [notice] 1#1: OS: Linux 6.11.10-300.fc41.x86_64
+2024/12/12 13:23:56 [notice] 1#1: start worker processes
+\end{codeblock}
+
+\vspace{-0.75em}
+
+\subsubsection{Health Checks} \label{sec:k8s_probes}
+
+\vspace{-0.2em}
+
+Kubernetes can check the health of the containers with \textbf{probes}, which usually are HTTP requests, but can be anything (even bash scripts). Three kinds exist:
+
+\begin{itemize}[noitemsep]
+    \item \textbf{Liveness}: confirms that a container is healthy and should not be restarted; containers that fail liveness checks are restarted.
+    \item \textbf{Readiness}: confirms that a container is ready to serve user requests; containers that fail readiness checks are removed from the service load balancers.
+    \item \textbf{Startup}: same as the liveness probe, for slow-starting containers.
+\end{itemize}
+
+\subsection{Resources and Probes in Practice} \label{sec:k8s_pod_extended}
+
+A more complete Pod declares the resources of its container and its probes. The example is an illustration: nginx itself does not expose health endpoints, whereas \texttt{nginx-gateway-fabric} does.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nginx
+  namespace: default
+spec:
+  containers:
+  - image: nginx
+    name: nginx
+    ports:
+    - containerPort: 8080
+      name: http
+      protocol: TCP
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "128Mi"
+      limits:
+        cpu: "1000m"
+        memory: "256Mi"
+    livenessProbe:
+      httpGet:
+        path: /healthy
+        port: 8080
+      initialDelaySeconds: 5
+      timeoutSeconds: 1
+      periodSeconds: 10
+      failureThreshold: 3
+    readinessProbe:
+      httpGet:
+        path: /ready
+        port: 8080
+      initialDelaySeconds: 30
+    volumeMounts:
+    - mountPath: "/usr/share/nginx/html/"
+      name: "nginx-data"
+  volumes:
+  - name: "nginx-data"
+    nfs:
+      server: my.nfs.server.local
+      path: "/srv/my-website"
+\end{codeblock}
+
+\subsubsection{Requests and Limits}
+
+The \texttt{requests} are the resources that the scheduler reserves for the container when choosing a node, while the \texttt{limits} are the maximum it may use, enforced through the control groups (\texttt{cpu.max} and \texttt{memory.max}). The CPU is expressed in millicores, so \texttt{500m} is half a core.
+
+\subsubsection{Probes and Volumes}
+
+The liveness probe requests \texttt{/healthy} every 10 seconds (\texttt{periodSeconds}), starting 5 seconds after the container is started and waiting up to 1 second for the answer; after 3 consecutive failures (\texttt{failureThreshold}) the container is restarted. The readiness probe requests \texttt{/ready}, starting after 30 seconds. Finally, the Pod mounts an NFS export as the document root of nginx, a further type of volume beyond the \texttt{hostPath} and \texttt{emptyDir} of the previous chapter.
+
+% \begin{tipsblock}[Take-home messages]
+%     A Kubernetes cluster can be built on virtual machines (KVM and QEMU, managed through libvirt and created with Vagrant), prepared with a few kernel settings and installed with \texttt{kubeadm}, choosing the ranges of the Pod and service networks. The cluster is described by objects, records of intent that Kubernetes continuously works to satisfy, and is driven with \texttt{kubectl}; its own components are Pods too. A Pod is the unit of deployment: its containers share a network namespace and volumes, its resources are requested and limited, and its health is verified with liveness, readiness and startup probes.
+% \end{tipsblock}

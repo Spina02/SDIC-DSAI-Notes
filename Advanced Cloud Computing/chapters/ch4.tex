@@ -1,0 +1,540 @@
+% Figure placeholder: includes the image if the file exists, otherwise draws a labelled box
+\providecommand{\figph}[2][\linewidth]{%
+  \IfFileExists{#2}{\includegraphics[width=#1]{#2}}{%
+    \fbox{\parbox[c][4cm][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small\ttfamily\detokenize{#2}\\[3pt]\rmfamily\itshape (figure to be added)}}}}
+
+\chapter{Kubernetes: \\Workloads and Services} \label{ch:workloads_services}
+
+\vspace{-1em}
+
+The previous chapter ran the first Pods on a small cluster. A Pod created by hand is however a bare unit: nothing replaces it when it is deleted or when its node fails, it cannot be scaled, and it has no notion of versions. This chapter introduces the objects that fill these gaps. The \textbf{controllers} (ReplicaSets, Deployments, Jobs, CronJobs, StatefulSets and DaemonSets) create and supervise Pods for different kinds of workloads, always following the declarative model of \cref{sec:k8s_objects}: the YAML states the desired state, and the cluster works to reach it. The \textbf{Services} give a stable network address to a changing set of Pods, and their implementation relies on \texttt{iptables}. The chapter closes with \textbf{Helm}, the package manager that bundles all these objects into a single installable unit.
+
+\section{Replicating Pods: ReplicaSets} \label{sec:replicasets}
+
+\subsection{Why Replicas} \label{sec:why_replicas}
+
+A \bfit{ReplicaSet} keeps a given number of identical Pods running at any time. It is meant for basic Pod management: it monitors the status of its Pods and performs failover, creating new ones when some of them disappear. Four reasons justify running multiple replicas of a container:
+
+\begin{itemize}[noitemsep]
+    \item \textbf{redundancy} and \textbf{failure toleration}: the service survives the loss of some copies;
+    \item \textbf{scale}: more replicas give a higher request-processing capacity;
+    \item \textbf{sharding}: different parts of a computation are processed in parallel.
+\end{itemize}
+
+A good metaphor is that a ReplicaSet combines a \emph{cookie cutter} (the Pod template) and a \emph{desired number of cookies} (the replicas) into a single object.
+
+\subsection{ReplicaSets and Pods} \label{sec:rs_pods}
+
+The relation between a ReplicaSet and its Pods is loose: the ReplicaSet creates and manages Pods, but it identifies them through a \textbf{label query} (the \texttt{selector}), not through a fixed list. Any Pod whose labels match the selector is counted as one of its replicas.
+
+\begin{observationblock}[Removing a label detaches a Pod]
+    Since membership is decided by labels, deleting a label from a Pod removes it from the ReplicaSet. The Pod keeps running, but it is no longer managed, and the ReplicaSet creates a replacement to restore the desired count. This is a handy way to isolate a misbehaving Pod for debugging without losing capacity.
+\end{observationblock}
+
+The labels are the same key-value pairs seen for the nodes in \cref{sec:k8s_nodes}, here attached to Pods.
+
+\subsection{Defining a ReplicaSet} \label{sec:rs_definition}
+
+The ReplicaSet below runs five Pods of nginx. The \texttt{selector} states which labels identify the Pods to manage, while the \texttt{template} is the cookie cutter: its labels must satisfy the selector, otherwise the ReplicaSet would never see the Pods it creates.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  labels:
+    app: nginx
+    version: "1.25.0"
+  name: nginx
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: nginx
+      version: "1.25.0"
+  template:
+    metadata:
+      labels:
+        app: nginx
+        version: "1.25.0"
+    spec:
+      containers:
+      - name: nginx
+        image: "nginx:1.25.0"
+\end{codeblock}
+
+The Pods get the name of the ReplicaSet followed by a random suffix (e.g., \texttt{nginx-8bntd}).
+
+\subsection{Typical Operations} \label{sec:rs_operations}
+
+\begin{codeblock}[language=bash, numbers=none]
+# describe the status
+$ kubectl describe rs nginx
+# recover the Pods by filtering on labels (the comma is a logical AND)
+$ kubectl get pods -l app=nginx,version="1.25.0"
+# scale imperatively
+$ kubectl scale replicasets nginx --replicas=4
+# delete the ReplicaSet, leaving its Pods running
+$ kubectl delete rs nginx --cascade=orphan
+\end{codeblock}
+
+\begin{warningblock}[Imperative versus declarative scaling]
+    \plaintt{kubectl scale} changes the live object only: the YAML file still says \plaintt{replicas: 5}, and applying it again would silently undo the change. The lecture notes write the last command with \plaintt{--cascade=false}, the older form of \plaintt{--cascade=orphan}.
+\end{warningblock}
+
+By default, deleting a ReplicaSet deletes its Pods too; the \texttt{orphan} option removes only the ReplicaSet.
+
+\subsection{Adding an Autoscaler} \label{sec:rs_autoscaler}
+
+The number of replicas does not need to be fixed by hand. The command below creates a \textbf{HorizontalPodAutoscaler} (HPA) that keeps the ReplicaSet between 1 and 3 Pods, trying to hold the average CPU utilization at 80\%.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+$ k get pods
+NAME          READY   STATUS    RESTARTS   AGE
+nginx-8bntd   1/1     Running   0          86s
+nginx-hmczx   1/1     Running   0          86s
+nginx-j2hsr   1/1     Running   0          86s
+nginx-l5l2b   1/1     Running   0          86s
+nginx-lsvsr   1/1     Running   0          86s
+$ k autoscale rs nginx --min=1 --max=3 --cpu-percent=80
+$ k get hpa
+NAME    REFERENCE          TARGETS        MIN  MAX  REP
+nginx   ReplicaSet/nginx   cpu: 10%/80%   1    3    1
+$ k get pods
+NAME          READY   STATUS    RESTARTS   AGE
+nginx-8bntd   1/1     Running   0          2m43s
+\end{codeblock}
+
+The \texttt{TARGETS} column compares the current utilization (10\%) with the target (80\%): the load is low, so the HPA scales the ReplicaSet from five Pods down to the minimum of one. The percentage is computed with respect to the CPU \texttt{requests} of the Pods (\cref{sec:k8s_pod_extended}), and the HPA reads the metrics from the same metrics API that \texttt{k top} needs (\cref{tab:kubectl_cmds}), so both must be available.
+
+\section{Rolling Out Versions: Deployments} \label{sec:deployments}
+
+\subsection{From ReplicaSets to Deployments} \label{sec:deploy_intro}
+
+A ReplicaSet has no idea of versions: changing its image does not touch the Pods already running. The \bfit{Deployment} is built on top of the ReplicaSet to manage the daily or weekly cadence of releasing new versions of an application (the \emph{rollout}). Its YAML contains a \textbf{Pod template} that describes the Pod, and the Deployment creates Pods matching that template through a ReplicaSet. In practice one always interacts with Deployments, never with the ReplicaSets below them.
+
+The cluster of the previous chapter already contains an example (\cref{sec:k8s_components}): the Deployment \texttt{coredns} owns the ReplicaSet \texttt{coredns-7c65d6cfc9}, which owns the two Pods \texttt{coredns-7c65d6cfc9-f482q} and \texttt{coredns-7c65d6cfc9-xndxh}. The name of each object extends the name of its parent, and the hash in the ReplicaSet name identifies the version of the Pod template.
+
+\subsection{Defining a Deployment} \label{sec:deploy_definition}
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+# k apply -f deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  namespace: default
+spec:
+  replicas: 5
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 10
+  strategy:
+    rollingUpdate:
+      # amount of extra pods
+      maxSurge: 25%
+      maxUnavailable: 25%
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: nginx
+  template:
+    metadata:
+      labels:
+        app: nginx
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+\end{codeblock}
+
+Beyond the fields of the ReplicaSet, three of them regulate the rollout. \texttt{progressDeadlineSeconds} is the time after which a rollout that is not progressing is reported as failed, \texttt{revisionHistoryLimit} is the number of old ReplicaSets kept for rollbacks, and \texttt{strategy} selects how the Pods are replaced.
+
+\subsection{Deployment Strategies} \label{sec:deploy_strategies}
+
+\subsubsection{Recreate}
+
+With the \texttt{Recreate} strategy, a change of the Pod template makes the Deployment terminate all the Pods of the old version before creating the new ones. It is simple, but it causes \textbf{downtime}.
+
+\subsubsection{RollingUpdate}
+
+The \texttt{RollingUpdate} strategy rolls out the new version while the service is still receiving traffic, with \textbf{no downtime}: a few Pods are updated at a time, moving incrementally until all of them run the new version. Two parameters bound the process, and each can be an absolute number or a percentage of the replicas:
+
+\begin{itemize}[noitemsep]
+    \item \texttt{maxSurge}: how many Pods above the desired number may exist during the update;
+    \item \texttt{maxUnavailable}: how many Pods below the desired number may be unavailable.
+\end{itemize}
+
+\begin{exampleblock}[Rolling update of five replicas]
+    With \plaintt{replicas: 5} and the values \plaintt{25\%} of the listing above, the surge is $\lceil 5 \cdot 0.25 \rceil = 2$ Pods (percentages are rounded up for the surge), while the unavailable Pods are $\lfloor 5 \cdot 0.25 \rfloor = 1$ (rounded down). The rollout therefore never has more than $5 + 2 = 7$ Pods, and never fewer than $5 - 1 = 4$ available ones.
+\end{exampleblock}
+
+\begin{warningblock}[Two versions at the same time]
+    During a rolling update the old and the new version of the service serve requests together, so they must be compatible with each other (same API, same data format).
+\end{warningblock}
+
+\subsection{Managing Rollouts} \label{sec:deploy_operations}
+
+Applying a file in which the container version changed triggers a rollout; the following commands follow it and, if needed, go back.
+
+\begin{codeblock}[language=bash, numbers=none]
+$ kubectl apply -f deployment.yaml
+$ kubectl rollout status deployments nginx
+$ kubectl rollout pause deployments nginx
+$ kubectl rollout resume deployments nginx
+$ kubectl rollout history deployment nginx
+$ kubectl rollout undo deployments nginx --to-revision=XXX
+\end{codeblock}
+
+Each revision corresponds to a ReplicaSet, and the old ones are kept (scaled to zero) up to \texttt{revisionHistoryLimit}: a rollback is nothing more than scaling an old ReplicaSet up again while the current one is scaled down. Only a change of the Pod template creates a new revision; changing the number of replicas does not.
+
+\section{Batch Workloads: Jobs and CronJobs} \label{sec:jobs}
+
+\subsection{Jobs} \label{sec:k8s_jobs}
+
+The Pods seen so far are expected to run forever. A \bfit{Job} instead runs a command until it completes, either once or on a schedule, or consuming data in parallel. The Job below runs \texttt{sleep} for 30 seconds in a busybox container.
+
+\begin{codeblock}[language=bash, numbers=none]
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sleep
+spec:
+  template:
+    spec:
+      containers:
+      - name: sleep
+        image: busybox
+        command:
+          - "/bin/sleep"
+          - "30"
+      restartPolicy: OnFailure
+\end{codeblock}
+
+\todo{Parallel Jobs (consuming data in parallel) are only mentioned in the slides: add the relevant fields and an example if they are covered in the lectures.}
+
+\subsubsection{Restart Policies}
+
+The \texttt{restartPolicy} tells what happens when the container fails. With \texttt{OnFailure} the container is restarted when it exits with a non-zero code, while with \texttt{Never} it is not. The default policy of ordinary Pods, \texttt{Always}, is not accepted in a Job, whose Pods are supposed to terminate.
+
+\subsection{CronJobs} \label{sec:k8s_cronjobs}
+
+A \bfit{CronJob} creates a Job on a schedule, in the same way as the Unix \texttt{cron} service: the \texttt{jobTemplate} is the Job described above, and the \texttt{schedule} says when to instantiate it.
+
+\begin{codeblock}[language=bash, numbers=none]
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sleep
+spec:
+  # at 3 AM
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: sleep
+            image: busybox
+            command:
+              - "/bin/sleep"
+              - "30"
+          restartPolicy: OnFailure
+\end{codeblock}
+
+\subsubsection{Schedule Notation}
+
+The schedule has five fields, in this order: minute (0-59), hour (0-23), day of the month (1-31), month (1-12) and day of the week (0-6, starting from Sunday). Each field accepts the following values.
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{Value} & \textbf{Meaning} \\
+        \hline
+        \plaintt{*} & any value \\
+        \plaintt{,} & list separator (\plaintt{1,15}) \\
+        \plaintt{-} & range of values (\plaintt{1-5}) \\
+        \plaintt{/} & step values (\plaintt{*/15}) \\
+        \hline
+    \end{tabularx}
+    \caption{Values accepted by the fields of a cron schedule.}
+    \label{tab:cron_values}
+\end{table}
+
+\vspace{-1em}
+
+\begin{exampleblock}[Reading cron schedules]
+    \begin{itemize}[noitemsep]
+        \item \plaintt{0 3 * * *}: at 03:00 every day (the CronJob above);
+        \item \plaintt{0 22 * * 1-5}: at 22:00 on every day from Monday through Friday;
+        \item \plaintt{*/15 9-17 * * 1-5}: every 15 minutes between 09:00 and 17:45, from Monday through Friday.
+    \end{itemize}
+\end{exampleblock}
+
+\section{Stateful and Per-Node Workloads} \label{sec:stateful_daemon}
+
+\subsection{StatefulSets} \label{sec:statefulsets}
+
+The Pods of a ReplicaSet are interchangeable, which is exactly what a stateful application (a database, for instance) cannot accept. The \bfit{StatefulSet} serves the scope of stateful applications by giving each Pod a stable identity:
+
+\begin{itemize}[noitemsep]
+    \item each Pod is identified by a number, and its hostname is sequential and contains that number (\texttt{sleep-0}, \texttt{sleep-1}, ...);
+    \item each Pod receives its own matching persistent storage;
+    \item when a Pod must be replaced, the new one is assigned the same numeric identifier and is attached to the same storage.
+\end{itemize}
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sleep
+spec:
+  serviceName: sleep
+  replicas: 2
+  selector:
+    matchLabels:
+      app: sleep
+  template:
+    metadata:
+      labels:
+        app: sleep
+    spec:
+      containers:
+      - name: sleep
+        image: busybox
+        command:
+          - "/bin/sleep"
+          - "3600"
+        volumeMounts:
+        - name: sleep-volume
+          mountPath: /storagedir
+  volumeClaimTemplates:
+  - metadata:
+      name: sleep-volume
+    spec:
+      storageClassName: longhorn
+      accessModes:
+        - ReadWriteOnce
+      resources:
+        requests:
+          storage: 10Mi
+\end{codeblock}
+
+The field \texttt{serviceName} names the (headless) Service that gives the Pods their stable network identity; it must exist separately, as the listing does not define it.
+
+\subsubsection{Persistent Storage per Pod}
+
+The storage of a StatefulSet is described by the \texttt{volumeClaimTemplates}. A \textbf{PersistentVolumeClaim} (PVC) is a request for storage, and for each Pod the StatefulSet creates one from the template (here \texttt{sleep-volume-sleep-0} and \texttt{sleep-volume-sleep-1}). The cluster satisfies the claim with a \textbf{PersistentVolume} (PV), which is provisioned automatically by the \textbf{StorageClass} named in the claim (in this example \texttt{longhorn}, a storage provider installed in the cluster). The access mode \texttt{ReadWriteOnce} allows the volume to be mounted read-write by a single node, and \texttt{10Mi} is the requested size. Since the claim belongs to the identity of the Pod and not to the Pod itself, the data survive its replacement.
+
+\subsection{DaemonSets} \label{sec:daemonsets}
+
+A \bfit{DaemonSet} runs exactly one Pod on each node of the cluster: when a node joins, it gets its Pod, and when it leaves, the Pod goes away. It is the tool for the components that must be present everywhere, such as the add-ons of the cluster (network, storage, discovery of peripherals) and part of the control plane. The \texttt{kube-proxy} of \cref{sec:k8s_components} is one of them: it shows one desired Pod because the cluster has one node.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{8.5}{10}\selectfont, xleftmargin=-1em, xrightmargin=-1em]
+NAMESPACE     NAME                        DESIRED  CURRENT  READY  UP-TO-DATE  AVAILABLE  NODE SELECTOR           AGE
+kube-system   daemonset.apps/kube-proxy   1        1        1      1           1          kubernetes.io/os=linux  53m
+\end{codeblock}
+
+The \texttt{NODE SELECTOR} column shows that a DaemonSet can be restricted to a subset of the nodes through their labels (\cref{sec:k8s_nodes}); \texttt{kube-proxy} runs on all the Linux ones.
+
+\subsection{Choosing a Workload Object} \label{sec:workload_summary}
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|l|X|}
+        \hline
+        \textbf{Object} & \textbf{Its Pods are} & \textbf{Typical use} \\
+        \hline
+        \plaintt{ReplicaSet} & identical and interchangeable & keep $N$ replicas running (used by Deployments) \\
+        \plaintt{Deployment} & managed through ReplicaSets & stateless services and their rollouts \\
+        \plaintt{Job} & run to completion & one-off tasks \\
+        \plaintt{CronJob} & created as Jobs on a schedule & periodic tasks \\
+        \plaintt{StatefulSet} & numbered, with their own storage & stateful applications \\
+        \plaintt{DaemonSet} & one per node & cluster add-ons \\
+        \hline
+    \end{tabularx}
+    \caption{The workload objects of Kubernetes.}
+    \label{tab:k8s_workloads}
+\end{table}
+
+\vspace{-1em}
+
+\section{Reaching the Pods: Services} \label{sec:services}
+
+\subsection{Why Services} \label{sec:services_why}
+
+Pods are ephemeral: they are replaced, rescheduled and scaled, and each new Pod gets a new IP address from the range of the node (\cref{sec:k8s_init}). A client cannot follow this churn. A \bfit{Service} is a stable network endpoint to access a set of Pods, with two goals: to \textbf{decouple} the consumers of a service from the Pods that implement it, and to enable \textbf{load balancing}, discovery and scaling. The Pods of a Service are chosen with a label selector, exactly as for a ReplicaSet (\cref{sec:rs_pods}); the Pods that fail their readiness probe are removed from the load balancing (\cref{sec:k8s_probes}), and the internal DNS provided by \texttt{coredns} lets clients use the name of the Service instead of its address.
+
+\begin{minipage}{0.5\textwidth}
+Figure~\ref{fig:services} sketches the setting. The Pods of a Deployment (here four, with the same label) take their addresses from the Pod network. The Service sits in front of them, with an address taken from the services range, and balances the requests of the clients among the Pods through \texttt{iptables} rules (\cref{sec:iptables}). The three kinds of Service differ in who can reach it.
+\end{minipage}%
+\hfill
+\begin{minipage}{0.47\textwidth}
+    \centering
+    \figph[\textwidth]{assets/services.png}
+
+    \vspace{-0.5em}
+
+    \captionof{figure}{A Service balancing the requests among the Pods of a Deployment.}
+    \label{fig:services}
+\end{minipage}
+
+\medskip
+
+\subsection{Kinds of Services} \label{sec:services_kinds}
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{Type} & \textbf{Reachable from} \\
+        \hline
+        \plaintt{ClusterIP} & inside the cluster only, through a virtual address of the services range \\
+        \plaintt{NodePort} & also from outside, through a port opened on the IP address of every node \\
+        \plaintt{LoadBalancer} & also from outside, through an external IP address; it needs an extra component, such as the cloud provider or, on bare metal, MetalLB \\
+        \hline
+    \end{tabularx}
+    \caption{The main types of Service.}
+    \label{tab:services_types}
+\end{table}
+
+\vspace{-1em}
+
+\subsection{Defining a Service} \label{sec:services_definition}
+
+The listing is a real Service, the webhook of MetalLB, of type \texttt{ClusterIP}.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+apiVersion: v1
+kind: Service
+metadata:
+  name: metallb-webhook-service
+  namespace: metallb-system
+spec:
+  type: ClusterIP
+  clusterIP: 10.98.93.4
+  ports:
+  - port: 443
+    protocol: TCP
+    targetPort: 9443
+  selector:
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/instance: metallb
+    app.kubernetes.io/name: metallb
+\end{codeblock}
+
+Clients contact the Service on its \texttt{port} (443), and the traffic is forwarded to the \texttt{targetPort} (9443) of the Pods that match the \texttt{selector}. The \texttt{clusterIP} lies in the default services range \texttt{10.96.0.0/12} chosen at \texttt{kubeadm init} (\cref{sec:k8s_init}); it is normally omitted and assigned automatically.
+
+\begin{observationblock}[A virtual address with no interface]
+    The address of a Service is not configured on any network interface, and no process listens on it. It exists only in the rules installed on every node by \plaintt{kube-proxy}, the DaemonSet of \cref{sec:k8s_components}, which intercept the packets sent to it. This is why the node preparation of \cref{sec:k8s_prepare} makes the bridged traffic visible to \plaintt{iptables}.
+\end{observationblock}
+
+\subsection{How iptables Works} \label{sec:iptables}
+
+\texttt{iptables} uses rules to decide what to do with a network packet. It is organized in four concepts:
+
+\begin{itemize}[noitemsep]
+    \item \textbf{Tables} are files that group similar rules, and each table consists of several chains;
+    \item \textbf{Chains} are strings of rules: when a packet is received, \texttt{iptables} finds the appropriate table and filters the packet through the chain until it finds a match;
+    \item \textbf{Rules} are statements that define the conditions for matching a packet, which is then sent to a target;
+    \item \textbf{Targets} are the decision about the packet: it is accepted, dropped or rejected.
+\end{itemize}
+
+\subsubsection{Tables}
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabularx}{\textwidth}{|l|X|}
+        \hline
+        \textbf{Table} & \textbf{Role} \\
+        \hline
+        \plaintt{filter} & the default table: the gatekeeper that decides which packets enter and leave a network \\
+        \plaintt{nat} & Network Address Translation: rules for routing packets to remote networks, used for packets that require alterations \\
+        \plaintt{mangle} & adjusts the IP header properties of the packets \\
+        \plaintt{raw} & exempts packets from connection tracking \\
+        \hline
+    \end{tabularx}
+    \caption{The tables of \texttt{iptables}.}
+    \label{tab:iptables_tables}
+\end{table}
+
+\vspace{-1em}
+
+\subsubsection{Chains}
+
+The chains are the rule lists within the tables, and each one is attached to a point of the path of a packet through the kernel.
+
+\begin{itemize}[noitemsep]
+    \item \texttt{INPUT}: incoming packets whose destination is a local application or service (in the \texttt{filter} and \texttt{mangle} tables);
+    \item \texttt{OUTPUT}: outgoing packets generated by a local application or service (present in all the tables);
+    \item \texttt{FORWARD}: packets that pass through the system from one network interface to another (in the \texttt{filter}, \texttt{mangle} and \texttt{security} tables);
+    \item \texttt{PREROUTING}: packets are altered before the routing decision;
+    \item \texttt{POSTROUTING}: packets are altered after it.
+\end{itemize}
+
+\subsection{Services and iptables} \label{sec:services_iptables}
+
+\texttt{kube-proxy} watches the Services and the Pods behind them and writes the corresponding rules in the \texttt{nat} table. When a packet is sent to the address of a Service, a rule rewrites its destination to the address of one of the Pods (a destination NAT, applied before the routing decision, hence in \texttt{PREROUTING} for the traffic coming from the Pods), and the choice among the Pods is made with equal probability. As Pods come and go, the rules are updated, and the clients never notice. The rules can be inspected on a node.
+
+\begin{codeblock}[language=bash, numbers=none]
+# NAT rules written by kube-proxy (on a node, as root)
+$ iptables -t nat -L -n
+\end{codeblock}
+
+\section{Packaging Applications: Helm} \label{sec:helm}
+
+\subsection{What Is Helm} \label{sec:helm_intro}
+
+A real application needs many of the objects of this chapter at once (Deployments, Services, storage and configuration), and writing them by hand for every installation is tedious. \bfit{Helm} is the package manager of Kubernetes, inspired by Homebrew and apt. It provides package repositories and search capabilities to find applications; the commands to install, upgrade and delete them; the possibility to configure a package before installing it; and a view of what is already installed and how it is configured.
+
+\subsection{Charts} \label{sec:helm_charts}
+
+A Helm package is called a \bfit{chart}: a set of files and directories that describe the resources to be installed. Three of them matter:
+
+\begin{itemize}[noitemsep]
+    \item \texttt{Chart.yaml}: the description of the chart;
+    \item \texttt{templates/}: the folder with the YAML templates of the Kubernetes objects;
+    \item \texttt{values.yaml}: the default configuration, which fills the templates.
+\end{itemize}
+
+At installation time Helm performs three steps: it reads the chart (downloading it if necessary), renders the templates with the values to generate the Kubernetes manifests, and sends the manifests to Kubernetes, which creates the resources in the cluster.
+
+\subsection{Helm Operations} \label{sec:helm_operations}
+
+The life cycle of an application with Helm has five operations: add a chart repository, discover a chart, configure and install it, upgrade the installation, and delete it. The listing uses the installation of Nextcloud as an example.
+
+\begin{codeblock}[language=bash, numbers=none, basicstyle=\ttfamily\fontsize{9.5}{11}\selectfont]
+# 1. add a chart repository (e.g., https://charts.bitnami.com/bitnami,
+#    https://kubernetes.github.io/ingress-nginx)
+$ helm repo add nextcloud https://nextcloud.github.io/helm/
+$ helm repo list
+# 2. discover charts (--versions lists the chart versions too)
+$ helm search repo nextcloud [--versions]
+# 3. configure (values.yaml) and install
+$ helm install nc nextcloud/nextcloud \
+    --namespace next-cloud --create-namespace -f values.yaml
+$ helm list -A
+# 4. upgrade the installation
+$ helm upgrade nc nextcloud/nextcloud --version x.x.x \
+    -n next-cloud -f values.yaml
+# 5. delete the installation
+$ helm uninstall nc -n next-cloud
+\end{codeblock}
+
+In the \texttt{install} command \texttt{nc} is the name of the installation, \texttt{nextcloud/nextcloud} is the chart (repository and name), and the file given with \texttt{-f} overrides the default values of the chart; \texttt{-A} lists the installations of all the namespaces. The same chart can be installed several times under different names.
+
+\subsubsection{Releases and Upgrades}
+
+An installation is called a \bfit{release}, defined as the pair (chart version, configuration). An upgrade moves a release to the next one, changing the chart version, the configuration, or both. Helm stores the old releases, so that it is possible to roll back, if the application supports it.
+
+\begin{codeblock}[language=bash, numbers=none]
+$ helm history nc -n next-cloud
+$ helm rollback nc 1 -n next-cloud
+\end{codeblock}
+
+\begin{tipsblock}[Take-home messages]
+    A bare Pod is not supervised, so applications are run by controllers that follow the declarative model. The ReplicaSet keeps $N$ identical Pods alive, selecting them by label, and can be autoscaled; the Deployment sits on top of it and manages the rollout of new versions through one ReplicaSet per revision, with the Recreate or RollingUpdate strategies and the possibility to roll back. Jobs and CronJobs run Pods to completion, once or on a cron schedule; StatefulSets give numbered Pods their own persistent storage through claims and storage classes; DaemonSets place one Pod on each node. Since Pods are ephemeral, a Service provides a stable virtual address (ClusterIP, NodePort or LoadBalancer) that \texttt{kube-proxy} implements with \texttt{iptables} rules rewriting the destination to one of the Pods. Helm packages all of this into charts, installed, upgraded and rolled back as releases.
+\end{tipsblock}
